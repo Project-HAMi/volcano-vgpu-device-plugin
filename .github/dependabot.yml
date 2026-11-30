@@ -8,10 +8,22 @@ updates:
       - dependency-type: direct
       - dependency-name: "github.com/NVIDIA/mig-parted"
         dependency-type: all
+    groups:
+      # the k8s.io modules share go.sum and are released together, and
+      # controller-runtime pins the same k8s.io minor
+      kubernetes:
+        patterns:
+          - k8s.io/*
+          - sigs.k8s.io/*
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # init, analyze and upload-sarif must run the same version
+      codeql-action:
+        patterns:
+          - github/codeql-action*
   - package-ecosystem: docker
     directory: /docker
     schedule:
