@@ -9,12 +9,10 @@ updates:
       - dependency-name: "github.com/NVIDIA/mig-parted"
         dependency-type: all
     groups:
-      # the k8s.io modules share go.sum and are released together, and
-      # controller-runtime pins the same k8s.io minor
+      # k8s.io/api, apimachinery, client-go and kubelet are released together
       kubernetes:
         patterns:
           - k8s.io/*
-          - sigs.k8s.io/*
   - package-ecosystem: github-actions
     directory: /
     schedule:
