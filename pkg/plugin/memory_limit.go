@@ -29,12 +29,12 @@ import (
 // memoryLimitEnvs returns the CUDA_DEVICE_MEMORY_LIMIT_<i> variables for the
 // devices of one container.
 //
-// HAMi-core applies the i-th limit to the i-th device that NVML lists inside
-// the container, and NVML lists devices by PCI bus ID, which is the order of
-// the host device index. The scheduler annotation can list the devices in any
-// order, so the limits are written in host index order. When a device is not in
-// the plugin's device list (for example one excluded by the filterdevice
-// config), the annotation order is kept.
+// HAMi-core indexes its limits by CUDA ordinal, so the i-th limit applies to
+// CUDA device i inside the container. The ordinals follow PCI bus ID, which is
+// the order of the host device index. The scheduler annotation can list the
+// devices in any order, so the limits are written in host index order. When a
+// device is not in the plugin's device list (for example one excluded by the
+// filterdevice config), the annotation order is kept.
 func memoryLimitEnvs(devs util.ContainerDevices, devices rm.Devices, factor int32) map[string]string {
 	envs := make(map[string]string, len(devs))
 	for i, dev := range orderByDeviceIndex(devs, devices) {
