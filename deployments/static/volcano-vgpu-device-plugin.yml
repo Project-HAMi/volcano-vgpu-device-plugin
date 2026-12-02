@@ -198,7 +198,15 @@ spec:
         lifecycle:
           postStart:
             exec:
-              command: ["/bin/sh", "-c", "cp -f /k8s-vgpu/lib/nvidia/* /usr/local/vgpu/"]
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  if [ -f /k8s-vgpu/bin/vgpu-init.sh ]; then
+                    exec /bin/sh /k8s-vgpu/bin/vgpu-init.sh
+                  else
+                    exec cp -f /k8s-vgpu/lib/nvidia/* /usr/local/vgpu/
+                  fi
         name: volcano-device-plugin
         env:
         - name: KLOG_LEVEL
