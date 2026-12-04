@@ -36,10 +36,12 @@ import (
 
 	spec "volcano.sh/k8s-device-plugin/api/config/v1"
 	"volcano.sh/k8s-device-plugin/pkg/config"
+	pluginflags "volcano.sh/k8s-device-plugin/pkg/flags"
 	"volcano.sh/k8s-device-plugin/pkg/info"
 	"volcano.sh/k8s-device-plugin/pkg/plugin"
 	"volcano.sh/k8s-device-plugin/pkg/rm"
 	"volcano.sh/k8s-device-plugin/pkg/util"
+	utilclient "volcano.sh/k8s-device-plugin/pkg/util/client"
 	"volcano.sh/k8s-device-plugin/pkg/watch"
 )
 
@@ -57,10 +59,11 @@ func init() {
 }
 
 type options struct {
-	flags           []cli.Flag
-	configFile      string
-	kubeletSocket   string
-	cdiFeatureFlags cli.StringSlice
+	flags            []cli.Flag
+	configFile       string
+	kubeletSocket    string
+	cdiFeatureFlags  cli.StringSlice
+	kubeClientConfig pluginflags.KubeClientConfig
 }
 
 func main() {
@@ -217,6 +220,7 @@ func main() {
 			EnvVars: []string{"DEVICE_CONFIG_NAMESPACE"},
 		},
 	}
+	c.Flags = append(c.Flags, o.kubeClientConfig.Flags()...)
 	o.flags = c.Flags
 
 	err := c.Run(os.Args)
@@ -293,6 +297,12 @@ func start(c *cli.Context, o *options) error {
 		return fmt.Errorf("unable to load config: %v", err)
 	}
 	spec.DisableResourceNamingInConfig(cfg)
+
+	kubeClient, err := utilclient.NewClientWithConfig(o.kubeClientConfig)
+	if err != nil {
+		return fmt.Errorf("failed to initialize Kubernetes client: %w", err)
+	}
+	utilclient.SetClient(kubeClient)
 
 	driverRoot := root(*cfg.Flags.Plugin.ContainerDriverRoot)
 	libraryPath := driverRoot.tryResolveLibrary("libnvidia-ml.so.1")
