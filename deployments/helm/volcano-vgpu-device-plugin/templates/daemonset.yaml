@@ -108,6 +108,10 @@ spec:
         - name: MOFED_ENABLED
           value: "false"
         {{- end }}
+        {{- if .Values.mpsv3.root }}
+        - name: HAMI_MPS_V3_ROOT
+          value: {{ .Values.mpsv3.root | quote }}
+        {{- end }}
         securityContext:
           allowPrivilegeEscalation: true
           privileged: true
@@ -131,14 +135,20 @@ spec:
           mountPath: {{ .Values.nvmlMock.driverRoot }}
           readOnly: true
         {{- else if .Values.cdi.enabled }}
-        - name: cdi-root
-          mountPath: /var/run/cdi
         - name: driver-root
           mountPath: /driver-root
           readOnly: true
         - name: usrbin
           mountPath: /usrbin
           readOnly: true
+        {{- end }}
+        {{- if and (not .Values.nvmlMock.enabled) (or .Values.cdi.enabled .Values.mpsv3.enabled) }}
+        - name: cdi-root
+          mountPath: /var/run/cdi
+        {{- end }}
+        {{- if .Values.mpsv3.root }}
+        - name: mpsv3-root
+          mountPath: {{ .Values.mpsv3.root }}
         {{- end }}
       {{- if and .Values.monitor.enabled (not .Values.nvmlMock.enabled) }}
       - name: monitor
@@ -235,12 +245,20 @@ spec:
         hostPath:
           path: /
           type: Directory
-      - name: cdi-root
-        hostPath:
-          path: /var/run/cdi
-          type: DirectoryOrCreate
       - name: usrbin
         hostPath:
           path: /usr/bin
           type: Directory
+      {{- end }}
+      {{- if and (not .Values.nvmlMock.enabled) (or .Values.cdi.enabled .Values.mpsv3.enabled) }}
+      - name: cdi-root
+        hostPath:
+          path: /var/run/cdi
+          type: DirectoryOrCreate
+      {{- end }}
+      {{- if .Values.mpsv3.root }}
+      - name: mpsv3-root
+        hostPath:
+          path: {{ .Values.mpsv3.root }}
+          type: DirectoryOrCreate
       {{- end }}

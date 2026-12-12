@@ -167,6 +167,10 @@ cdi:
   nvidiaHookPath: "/usr/bin/nvidia-ctk"
   nvidiaDriverRoot: "/"
 
+mpsv3:
+  enabled: false
+  root: ""
+
 # nvml-mock configuration for testing without real GPUs
 # When enabled, the device-plugin will use the fake NVML library from nvml-mock
 # to simulate GPU devices. The monitor container is automatically disabled.
