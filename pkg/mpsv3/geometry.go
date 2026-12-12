@@ -19,6 +19,7 @@ package mpsv3
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 )
 
 // MPSV3Geometry captures the hardware multiprocessor properties for static SM partitioning.
@@ -71,4 +72,22 @@ func DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 		return g, fmt.Errorf("invalid MPS SM geometry %+v", g)
 	}
 	return g, nil
+}
+
+// GeometryFromEnv loads per-GPU MPS v3 SM geometry from HAMI_MPS_V3_GEOMETRY if set.
+func GeometryFromEnv() (map[string]MPSV3Geometry, error) {
+	raw := os.Getenv("HAMI_MPS_V3_GEOMETRY")
+	if raw == "" {
+		return nil, nil
+	}
+	var geom map[string]MPSV3Geometry
+	if err := json.Unmarshal([]byte(raw), &geom); err != nil {
+		return nil, fmt.Errorf("invalid HAMI_MPS_V3_GEOMETRY: %w", err)
+	}
+	for gpu, g := range geom {
+		if g.SMs <= 0 || g.Chunk <= 0 {
+			return nil, fmt.Errorf("invalid MPS SM geometry for %s: %+v", gpu, g)
+		}
+	}
+	return geom, nil
 }

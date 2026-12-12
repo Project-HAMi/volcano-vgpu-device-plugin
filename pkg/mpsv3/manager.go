@@ -339,7 +339,7 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 		}
 	}
 	if a.ComputeMode != m.policy.ComputeMode {
-		return false, fmt.Errorf("pod MPS mode %q does not match node mode %q", a.ComputeMode, m.policy.ComputeMode)
+		return false, &TerminalError{Err: fmt.Errorf("pod MPS mode %q does not match node mode %q", a.ComputeMode, m.policy.ComputeMode)}
 	}
 
 	// Idempotency: reconfirm if matching prepared allocation already exists
@@ -355,28 +355,28 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 		if !old.Prepared || old.CleanupPending {
 			return false, fmt.Errorf("previous MPS allocation %s is incomplete/pending cleanup", a.Namespace)
 		}
-		return false, fmt.Errorf("MPS allocation %s already exists with different limits", a.Namespace)
+		return false, &TerminalError{Err: fmt.Errorf("MPS allocation %s already exists with different limits", a.Namespace)}
 	}
 
 	if a.Memory <= 0 {
-		return false, fmt.Errorf("MPS allocation memory must be positive, got %d", a.Memory)
+		return false, &TerminalError{Err: fmt.Errorf("MPS allocation memory must be positive, got %d", a.Memory)}
 	}
 
 	// Validate socket path length: Linux Unix domain socket limit is 108 bytes
 	socketPath := filepath.Join(m.root, "pipe", a.Server, a.Namespace, "control")
 	if len(socketPath) >= 104 {
-		return false, fmt.Errorf("MPS namespace socket path too long (%d chars): %s", len(socketPath), socketPath)
+		return false, &TerminalError{Err: fmt.Errorf("MPS namespace socket path too long (%d chars): %s", len(socketPath), socketPath)}
 	}
 
-	// Block mixing static SM and percentage pods on the same GPU
+	// Block mixing static SM and percentage pods on the same GPU (including CleanupPending whose daemon resources may still exist)
 	for otherKey, other := range m.allocations {
-		if otherKey == a.Namespace || other.CleanupPending {
+		if otherKey == a.Namespace {
 			continue
 		}
 		if (a.SMCount > 0) != (other.SMCount > 0) {
 			for _, gpu := range a.GPUs {
 				if slices.Contains(other.GPUs, gpu) {
-					return false, fmt.Errorf("cannot mix static SM and percentage MPS allocations on GPU %s", gpu)
+					return false, &TerminalError{Err: fmt.Errorf("cannot mix static SM and percentage MPS allocations on GPU %s", gpu)}
 				}
 			}
 		}
@@ -387,10 +387,10 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 		for _, gpu := range a.GPUs {
 			geom, ok := m.geometry[gpu]
 			if !ok {
-				return false, fmt.Errorf("missing MPS SM geometry for GPU %s", gpu)
+				return false, &TerminalError{Err: fmt.Errorf("missing MPS SM geometry for GPU %s", gpu)}
 			}
 			if err := a.SMPolicy.Validate(geom, a.SMCount); err != nil {
-				return false, fmt.Errorf("invalid MPS v3 SM policy on %s: %w", gpu, err)
+				return false, &TerminalError{Err: fmt.Errorf("invalid MPS v3 SM policy on %s: %w", gpu, err)}
 			}
 		}
 	}
@@ -514,6 +514,22 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 		return rollback(err)
 	}
 	return true, nil
+}
+
+// Reconcile releases allocations for deleted pods and retries pending cleanups.
+func (m *Manager) Reconcile(ctx context.Context, livePods map[string]bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var reconcileErr error
+	for key, a := range m.allocations {
+		if !livePods[a.PodUID] || a.CleanupPending {
+			if err := m.releaseLocked(ctx, key); err != nil {
+				reconcileErr = errors.Join(reconcileErr, err)
+			}
+		}
+	}
+	return reconcileErr
 }
 
 // Release cleans up an allocation's daemon resources and CDI files.

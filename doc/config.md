@@ -1,5 +1,12 @@
 # Global Config
 
+## Kubernetes API client rate limits
+
+* `KUBE_API_QPS` (`--kube-api-qps` or `kubeAPI.qps` in Helm): Client QPS limit. Must be a positive finite number representable as a float32. Default: `5`.
+* `KUBE_API_BURST` (`--kube-api-burst` or `kubeAPI.burst` in Helm): Client burst limit. Must be a positive integer. Default: `10`.
+
+Unset, non-positive, or non-finite values use defaults; invalid numeric values log a warning. Malformed values cause parsing to fail, even if overridden by a flag. Flags override valid environment values. The clientset shares one rate limiter.
+
 ## Device Configs: ConfigMap
 
 **Note:**

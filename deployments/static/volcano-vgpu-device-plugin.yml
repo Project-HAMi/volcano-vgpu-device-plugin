@@ -198,7 +198,15 @@ spec:
         lifecycle:
           postStart:
             exec:
-              command: ["/bin/sh", "-c", "cp -f /k8s-vgpu/lib/nvidia/* /usr/local/vgpu/"]
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  if [ -f /k8s-vgpu/bin/vgpu-init.sh ]; then
+                    exec /bin/sh /k8s-vgpu/bin/vgpu-init.sh
+                  else
+                    exec cp -f /k8s-vgpu/lib/nvidia/* /usr/local/vgpu/
+                  fi
         name: volcano-device-plugin
         env:
         - name: KLOG_LEVEL
@@ -222,6 +230,9 @@ spec:
             drop: ["ALL"]
             add: ["SYS_ADMIN"]
         volumeMounts:
+        - name: host-cgroup
+          mountPath: /host-cgroup
+          readOnly: true
         - name: deviceconfig
           mountPath: /config
         - name: device-plugin
@@ -269,6 +280,10 @@ spec:
         - name: lib
           mountPath: /usr/local/vgpu
       volumes:
+      - name: host-cgroup
+        hostPath:
+          path: /sys/fs/cgroup
+          type: Directory
       - name: deviceconfig
         configMap:
           name: volcano-vgpu-node-config

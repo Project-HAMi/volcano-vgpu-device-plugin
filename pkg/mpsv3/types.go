@@ -19,6 +19,7 @@ package mpsv3
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -111,6 +112,20 @@ func (a Allocation) CDISpec(root string) ([]byte, error) {
 		},
 	}
 	return json.Marshal(spec)
+}
+
+// TerminalError wraps an allocation error that should not be retried.
+type TerminalError struct {
+	Err error
+}
+
+func (e *TerminalError) Error() string { return e.Err.Error() }
+func (e *TerminalError) Unwrap() error { return e.Err }
+
+// IsTerminal reports whether err is a non-retryable terminal allocation error.
+func IsTerminal(err error) bool {
+	var te *TerminalError
+	return errors.As(err, &te)
 }
 
 // atomicMPSFile atomically writes data to destination path via temp file and directory fsync.

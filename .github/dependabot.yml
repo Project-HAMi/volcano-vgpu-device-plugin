@@ -8,10 +8,20 @@ updates:
       - dependency-type: direct
       - dependency-name: "github.com/NVIDIA/mig-parted"
         dependency-type: all
+    groups:
+      # k8s.io/api, apimachinery, client-go and kubelet are released together
+      kubernetes:
+        patterns:
+          - k8s.io/*
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # init, analyze and upload-sarif must run the same version
+      codeql-action:
+        patterns:
+          - github/codeql-action*
   - package-ecosystem: docker
     directory: /docker
     schedule:

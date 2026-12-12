@@ -5,6 +5,8 @@ dropping one of them. */}}
 {{- if and .Values.nvmlMock.enabled .Values.cdi.enabled }}
 {{- fail "nvmlMock.enabled and cdi.enabled are mutually exclusive; the nvml-mock driver root would override the CDI driver root. Disable one of them." }}
 {{- end }}
+{{/* Older releases may not have kubeAPI when upgraded with --reuse-values. */}}
+{{- $kubeAPI := .Values.kubeAPI | default dict }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -50,7 +52,15 @@ spec:
         lifecycle:
           postStart:
             exec:
-              command: ["/bin/sh", "-c", "cp -f /k8s-vgpu/lib/nvidia/* /usr/local/vgpu/"]
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  if [ -f /k8s-vgpu/bin/vgpu-init.sh ]; then
+                    exec /bin/sh /k8s-vgpu/bin/vgpu-init.sh
+                  else
+                    exec cp -f /k8s-vgpu/lib/nvidia/* /usr/local/vgpu/
+                  fi
         env:
         - name: NODE_NAME
           valueFrom:
@@ -68,6 +78,11 @@ spec:
           value: {{ .Values.namespace | quote }}
         - name: KLOG_LEVEL
           value: {{ .Values.logging.klogLevel | quote }}
+        # Kubernetes API client-side rate limits for the plugin container.
+        - name: KUBE_API_QPS
+          value: {{ get $kubeAPI "qps" | default 5 | toString | quote }}
+        - name: KUBE_API_BURST
+          value: {{ get $kubeAPI "burst" | default 10 | int | quote }}
         {{- if .Values.nvmlMock.enabled }}
         - name: NVIDIA_DRIVER_ROOT
           value: {{ .Values.nvmlMock.driverRoot }}
@@ -100,6 +115,9 @@ spec:
             drop: ["ALL"]
             add: ["SYS_ADMIN"]
         volumeMounts:
+        - name: host-cgroup
+          mountPath: /host-cgroup
+          readOnly: true
         - name: deviceconfig
           mountPath: /config
         - name: device-plugin
@@ -164,6 +182,10 @@ spec:
           mountPath: /usr/local/vgpu
       {{- end }}
       volumes:
+      - name: host-cgroup
+        hostPath:
+          path: {{ .Values.hostPaths.sys }}/fs/cgroup
+          type: Directory
       {{- if and .Values.nodeConfig.enabled .Values.nodeConfig.configs }}
       - name: deviceconfig
         configMap:

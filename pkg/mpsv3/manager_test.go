@@ -610,3 +610,72 @@ func TestManagerRollbackFailureRetainsPendingCleanup(t *testing.T) {
 		t.Fatalf("expected persisted CleanupPending=true allocation, got ok=%v, reloaded=%+v", ok, reloaded)
 	}
 }
+
+func TestManagerReconcileAndPendingMixGuard(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "mp")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+
+	mock := newMockDaemonRunner()
+	mgr := NewManager(
+		WithRoot(filepath.Join(tmpDir, "mps-v3")),
+		WithCDIRoot(filepath.Join(tmpDir, "cdi")),
+		WithCommandRunner(mock.Run),
+		WithPolicy(MPSV3NodeConfig{ComputeMode: ComputeModeNamespaceCap}),
+		WithGeometry(map[string]MPSV3Geometry{
+			"GPU-1": {SMs: 108, Chunk: 2},
+		}),
+	)
+	ctx := context.Background()
+	if err := mgr.Start(ctx, map[string]bool{}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer mgr.Close()
+
+	smAlloc := Allocation{
+		ComputeMode: ComputeModeNamespaceCap,
+		PodUID:      "pod-sm-pending",
+		Container:   "ctr-sm",
+		GPUs:        []string{"GPU-1"},
+		Memory:      2048,
+		Percent:     19,
+		SMCount:     20,
+	}
+	smAlloc.Server = smAlloc.ServerName()
+	smAlloc.Namespace = HashName("ns", smAlloc.PodUID+"/"+smAlloc.Container)
+	if _, err := mgr.Ensure(ctx, smAlloc); err != nil {
+		t.Fatalf("Ensure static SM failed: %v", err)
+	}
+
+	// Simulate failed Release leaving CleanupPending=true
+	mock.failContains = "server delete"
+	if err := mgr.Release(ctx, smAlloc.Namespace); err == nil {
+		t.Fatalf("expected Release to fail")
+	}
+
+	// Percentage allocation on the same GPU must still be blocked while CleanupPending exists
+	pctAlloc := Allocation{
+		ComputeMode: ComputeModeNamespaceCap,
+		PodUID:      "pod-pct-new",
+		Container:   "ctr-pct",
+		GPUs:        []string{"GPU-1"},
+		Memory:      2048,
+		Percent:     50,
+	}
+	pctAlloc.Server = pctAlloc.ServerName()
+	pctAlloc.Namespace = HashName("ns", pctAlloc.PodUID+"/"+pctAlloc.Container)
+	if _, err := mgr.Ensure(ctx, pctAlloc); err == nil || !strings.Contains(err.Error(), "cannot mix static SM and percentage") {
+		t.Fatalf("expected mixing guard to block against CleanupPending allocation, got: %v", err)
+	}
+
+	// Once daemon recovers, Reconcile retries CleanupPending and cleans up
+	mock.failContains = ""
+	if err := mgr.Reconcile(ctx, map[string]bool{}); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+	if len(mgr.allocations) != 0 {
+		t.Fatalf("expected 0 allocations after Reconcile, got %d", len(mgr.allocations))
+	}
+}

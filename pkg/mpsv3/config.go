@@ -18,6 +18,8 @@ package mpsv3
 
 import (
 	"fmt"
+	"os"
+	"strconv"
 )
 
 const (
@@ -63,4 +65,20 @@ func (c MPSV3NodeConfig) Resolve() (MPSV3NodeConfig, error) {
 		return c, fmt.Errorf("MPS timesliceYieldLevel must be omitted, 1 or 2")
 	}
 	return c, nil
+}
+
+// NodeConfigFromEnv loads and resolves MPSV3NodeConfig from environment variables.
+func NodeConfigFromEnv() (MPSV3NodeConfig, error) {
+	cfg := MPSV3NodeConfig{
+		ComputeMode: os.Getenv("HAMI_MPS_V3_COMPUTE_MODE"),
+		Timeslice:   os.Getenv("HAMI_MPS_V3_TIMESLICE"),
+	}
+	if raw := os.Getenv("HAMI_MPS_V3_TIMESLICE_YIELD_LEVEL"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid HAMI_MPS_V3_TIMESLICE_YIELD_LEVEL %q: %w", raw, err)
+		}
+		cfg.TimesliceYieldLevel = &v
+	}
+	return cfg.Resolve()
 }

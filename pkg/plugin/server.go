@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -101,8 +102,9 @@ type nvidiaDevicePlugin struct {
 
 	imexChannels imex.Channels
 
-	mps   mpsOptions
-	mpsv3 *mpsv3.Allocator
+	mps     mpsOptions
+	mpsv3   *mpsv3.Allocator
+	mpsv3WG sync.WaitGroup
 
 	migCurrent config.MigPartedSpec
 
@@ -120,7 +122,19 @@ func (o *options) devicePluginForResource(ctx context.Context, resourceManager r
 
 	var mpsv3Alloc *mpsv3.Allocator
 	if resourceManager.Resource() == spec.ResourceName(util.ResourceName) && config.Mode == mpsv3.OperatingModeMPSV3 {
-		mpsv3Alloc = mpsv3.NewAllocator(mpsv3.NewManager())
+		policy, pErr := mpsv3.NodeConfigFromEnv()
+		if pErr != nil {
+			return nil, fmt.Errorf("invalid MPS v3 node config: %w", pErr)
+		}
+		geom, gErr := mpsv3.GeometryFromEnv()
+		if gErr != nil {
+			return nil, fmt.Errorf("invalid MPS v3 GPU geometry: %w", gErr)
+		}
+		mgrOpts := []mpsv3.ManagerOption{mpsv3.WithPolicy(policy)}
+		if len(geom) > 0 {
+			mgrOpts = append(mgrOpts, mpsv3.WithGeometry(geom))
+		}
+		mpsv3Alloc = mpsv3.NewAllocator(mpsv3.NewManager(mgrOpts...))
 	}
 
 	plugin := nvidiaDevicePlugin{
@@ -197,20 +211,10 @@ func (plugin *nvidiaDevicePlugin) Start(kubeletSocket string) error {
 	}
 
 	if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
-		livePods := make(map[string]bool)
-		if kubeClient := client.GetClient(); kubeClient != nil {
-			nodeName := os.Getenv("NODE_NAME")
-			listOpts := metav1.ListOptions{}
-			if nodeName != "" {
-				listOpts.FieldSelector = "spec.nodeName=" + nodeName
-			}
-			if podList, err := kubeClient.CoreV1().Pods("").List(plugin.ctx, listOpts); err == nil {
-				for _, p := range podList.Items {
-					livePods[string(p.UID)] = true
-				}
-			} else {
-				klog.Warningf("Failed to list pods for MPS v3 recovery: %v", err)
-			}
+		livePods, err := listNodePodUIDs(plugin.ctx)
+		if err != nil {
+			plugin.cleanup()
+			return fmt.Errorf("failed to list pods for MPS v3 recovery: %w", err)
 		}
 		if err := plugin.mpsv3.Manager().Start(plugin.ctx, livePods); err != nil {
 			plugin.cleanup()
@@ -220,8 +224,15 @@ func (plugin *nvidiaDevicePlugin) Start(kubeletSocket string) error {
 
 	if err := plugin.Serve(); err != nil {
 		klog.Errorf("Could not start device plugin for '%s': %s", plugin.rm.Resource(), err)
+		if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
+			plugin.mpsv3.Manager().Close()
+		}
 		plugin.cleanup()
 		return err
+	}
+	if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
+		plugin.mpsv3WG.Add(1)
+		go plugin.reconcileMPSV3(plugin.stop)
 	}
 	klog.Infof("Starting to serve '%s' on %s", plugin.rm.Resource(), plugin.socket)
 
@@ -278,11 +289,50 @@ func (plugin *nvidiaDevicePlugin) Stop() error {
 	if err := os.Remove(plugin.socket); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	plugin.cleanup()
+	plugin.mpsv3WG.Wait()
 	if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
 		plugin.mpsv3.Manager().Close()
 	}
-	plugin.cleanup()
 	return nil
+}
+
+func listNodePodUIDs(ctx context.Context) (map[string]bool, error) {
+	livePods := make(map[string]bool)
+	kubeClient := client.GetClient()
+	if kubeClient == nil {
+		return livePods, nil
+	}
+	nodeName := os.Getenv("NODE_NAME")
+	listOpts := metav1.ListOptions{}
+	if nodeName != "" {
+		listOpts.FieldSelector = "spec.nodeName=" + nodeName
+	}
+	podList, err := kubeClient.CoreV1().Pods("").List(ctx, listOpts)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range podList.Items {
+		livePods[string(p.UID)] = true
+	}
+	return livePods, nil
+}
+
+func (plugin *nvidiaDevicePlugin) reconcileMPSV3(stop <-chan interface{}) {
+	defer plugin.mpsv3WG.Done()
+	for {
+		if !sleepUnlessStopped(stop, 30*time.Second) {
+			return
+		}
+		livePods, err := listNodePodUIDs(plugin.ctx)
+		if err != nil {
+			klog.Warningf("MPS v3 reconciliation skipped, failed to list pods: %v", err)
+			continue
+		}
+		if err := plugin.mpsv3.Manager().Reconcile(plugin.ctx, livePods); err != nil {
+			klog.Warningf("MPS v3 reconciliation error: %v", err)
+		}
+	}
 }
 
 // Serve starts the gRPC server of the device plugin.
@@ -484,12 +534,6 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 				util.PodAllocationFailed(nodeName, current)
 				return nil, fmt.Errorf("failed to get allocate response: %v", err)
 			}
-			err = util.EraseNextDeviceTypeFromAnnotation(util.NvidiaGPUDevice, *current)
-			if err != nil {
-				klog.Errorln("Erase annotation failed", err.Error())
-				util.PodAllocationFailed(nodeName, current)
-				return &pluginapi.AllocateResponse{}, err
-			}
 
 			if config.Mode == mpsv3.OperatingModeMPSV3 {
 				if plugin.mpsv3 == nil {
@@ -498,14 +542,13 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 				}
 				if err := plugin.mpsv3.Allocate(ctx, current, currentCtr, devreq, response); err != nil {
 					klog.Errorln("MPS v3 allocate failed", err.Error())
-					util.PodAllocationFailed(nodeName, current)
+					if mpsv3.IsTerminal(err) {
+						util.PodAllocationFailed(nodeName, current)
+					}
 					return &pluginapi.AllocateResponse{}, err
 				}
 			} else if config.Mode != "mig" {
-				for i, dev := range devreq {
-					limitKey := fmt.Sprintf("CUDA_DEVICE_MEMORY_LIMIT_%v", i)
-					response.Envs[limitKey] = fmt.Sprintf("%vm", dev.Usedmem*int32(config.GPUMemoryFactor))
-				}
+				maps.Copy(response.Envs, memoryLimitEnvs(devreq, plugin.rm.Devices(), int32(config.GPUMemoryFactor)))
 				response.Envs["CUDA_DEVICE_SM_LIMIT"] = fmt.Sprint(devreq[0].Usedcores)
 				response.Envs["CUDA_DEVICE_MEMORY_SHARED_CACHE"] = fmt.Sprintf("/tmp/vgpu/%v.cache", uuid.New().String())
 
@@ -560,6 +603,12 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 						ReadOnly: true},
 					)
 				}
+			}
+
+			if err := util.EraseNextDeviceTypeFromAnnotation(util.NvidiaGPUDevice, *current); err != nil {
+				klog.Errorln("Erase annotation failed", err.Error())
+				util.PodAllocationFailed(nodeName, current)
+				return &pluginapi.AllocateResponse{}, err
 			}
 			responses.ContainerResponses = append(responses.ContainerResponses, response)
 		}
