@@ -28,11 +28,19 @@ type MPSV3Geometry struct {
 	Chunk int64 `json:"chunk"`
 }
 
+// Validate ensures the geometry has valid SM count and chunk size bounds.
+func (g MPSV3Geometry) Validate() error {
+	if g.SMs <= 0 || g.SMs > 100000 || g.Chunk <= 0 || g.Chunk > g.SMs {
+		return fmt.Errorf("invalid MPS SM geometry %+v", g)
+	}
+	return nil
+}
+
 // Partition calculates the chunk count and remainder status for a requested SM count.
 // Static SM allocations must exactly align to chunk boundaries, except when matching
 // the device's physical non-power-of-two remainder.
 func (g MPSV3Geometry) Partition(sms int64) (chunks int64, remainder bool, err error) {
-	if g.SMs <= 0 || g.SMs > 100000 || g.Chunk <= 0 || sms <= 0 || sms > g.SMs || sms/g.Chunk == 0 {
+	if err := g.Validate(); err != nil || sms <= 0 || sms > g.SMs || sms/g.Chunk == 0 {
 		return 0, false, fmt.Errorf("SM count %d does not fit device geometry %+v", sms, g)
 	}
 	rem := sms % g.Chunk
@@ -68,8 +76,8 @@ func DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	if err != nil {
 		return g, fmt.Errorf("failed to decode geometry: %w", err)
 	}
-	if g.SMs <= 0 || g.Chunk <= 0 {
-		return g, fmt.Errorf("invalid MPS SM geometry %+v", g)
+	if err := g.Validate(); err != nil {
+		return g, err
 	}
 	return g, nil
 }
@@ -85,8 +93,8 @@ func GeometryFromEnv() (map[string]MPSV3Geometry, error) {
 		return nil, fmt.Errorf("invalid HAMI_MPS_V3_GEOMETRY: %w", err)
 	}
 	for gpu, g := range geom {
-		if g.SMs <= 0 || g.Chunk <= 0 {
-			return nil, fmt.Errorf("invalid MPS SM geometry for %s: %+v", gpu, g)
+		if err := g.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid MPS SM geometry for %s: %w", gpu, err)
 		}
 	}
 	return geom, nil

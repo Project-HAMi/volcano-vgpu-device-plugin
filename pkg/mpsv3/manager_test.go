@@ -311,7 +311,9 @@ func TestManagerRollbackOnFailure(t *testing.T) {
 		WithPolicy(MPSV3NodeConfig{ComputeMode: ComputeModeNamespaceCap}),
 	)
 	ctx := context.Background()
-	_ = mgr.Start(ctx, map[string]bool{})
+	if err := mgr.Start(ctx, map[string]bool{}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
 	defer mgr.Close()
 
 	alloc := Allocation{
@@ -326,13 +328,16 @@ func TestManagerRollbackOnFailure(t *testing.T) {
 	alloc.Namespace = HashName("ns", alloc.PodUID+"/"+alloc.Container)
 
 	_, err = mgr.Ensure(ctx, alloc)
-	if err == nil {
-		t.Fatalf("expected Ensure to fail with injected namespace create error")
+	if err == nil || !strings.Contains(err.Error(), "namespace create") {
+		t.Fatalf("expected Ensure to fail with injected namespace create error, got: %v", err)
 	}
 
-	// Verify rollback cleaned up in-memory and persisted allocations
+	// Verify rollback cleaned up in-memory and persisted allocations and removed created server
 	if len(mgr.allocations) != 0 {
 		t.Errorf("expected 0 allocations after rollback, got %d", len(mgr.allocations))
+	}
+	if len(mock.servers) != 0 {
+		t.Errorf("expected created server to be removed on rollback, got %v", mock.servers)
 	}
 }
 
@@ -670,12 +675,32 @@ func TestManagerReconcileAndPendingMixGuard(t *testing.T) {
 		t.Fatalf("expected mixing guard to block against CleanupPending allocation, got: %v", err)
 	}
 
-	// Once daemon recovers, Reconcile retries CleanupPending and cleans up
+	// Once daemon recovers, Reconcile retries CleanupPending even while the pod is still in livePods
 	mock.failContains = ""
-	if err := mgr.Reconcile(ctx, map[string]bool{}); err != nil {
+	if err := mgr.Reconcile(ctx, map[string]bool{smAlloc.PodUID: true}); err != nil {
 		t.Fatalf("Reconcile failed: %v", err)
 	}
 	if len(mgr.allocations) != 0 {
-		t.Fatalf("expected 0 allocations after Reconcile, got %d", len(mgr.allocations))
+		t.Fatalf("expected 0 allocations after Reconcile with live pod, got %d", len(mgr.allocations))
+	}
+
+	// Verify dead-pod cleanup and snapshot-generation protection
+	snapGen := mgr.Generation()
+	if _, err := mgr.Ensure(ctx, pctAlloc); err != nil {
+		t.Fatalf("Ensure percentage allocation failed: %v", err)
+	}
+	// Stale snapshot taken before Ensure must NOT release pctAlloc
+	if err := mgr.ReconcileSnapshot(ctx, map[string]bool{}, snapGen); err != nil {
+		t.Fatalf("ReconcileSnapshot failed: %v", err)
+	}
+	if len(mgr.allocations) != 1 {
+		t.Fatalf("expected allocation committed after snapshot to remain, got %d", len(mgr.allocations))
+	}
+	// Fresh snapshot with empty livePods must release dead pod
+	if err := mgr.Reconcile(ctx, map[string]bool{}); err != nil {
+		t.Fatalf("Reconcile dead pod failed: %v", err)
+	}
+	if len(mgr.allocations) != 0 {
+		t.Fatalf("expected 0 allocations after dead-pod Reconcile, got %d", len(mgr.allocations))
 	}
 }

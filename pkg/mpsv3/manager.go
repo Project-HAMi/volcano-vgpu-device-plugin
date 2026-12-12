@@ -55,6 +55,8 @@ type Manager struct {
 	healthy          atomic.Bool
 	incompatibleGPUs map[string]bool
 	unhealthyGPUs    atomic.Pointer[map[string]bool]
+	recoveryFailures map[string]Allocation
+	allocGen         map[string]uint64
 	generation       uint64
 
 	deviceAllocations atomic.Pointer[map[string]Allocation]
@@ -117,6 +119,8 @@ func NewManager(opts ...ManagerOption) *Manager {
 		allocations:      make(map[string]Allocation),
 		geometry:         make(map[string]MPSV3Geometry),
 		incompatibleGPUs: make(map[string]bool),
+		recoveryFailures: make(map[string]Allocation),
+		allocGen:         make(map[string]uint64),
 		policy:           MPSV3NodeConfig{ComputeMode: ComputeModeNamespaceCap},
 	}
 	for _, opt := range opts {
@@ -289,7 +293,7 @@ func (m *Manager) Recover(ctx context.Context, livePods map[string]bool) error {
 			}
 		}
 	}
-	unhealthy := make(map[string]bool)
+	m.recoveryFailures = make(map[string]Allocation)
 	for key, a := range m.allocations {
 		var allocErr error
 		if !livePods[a.PodUID] || !a.Prepared || a.CleanupPending {
@@ -299,13 +303,28 @@ func (m *Manager) Recover(ctx context.Context, livePods map[string]bool) error {
 		}
 		if allocErr != nil {
 			klog.ErrorS(allocErr, "Failed to recover MPS allocation", "namespace", key)
-			for _, gpu := range a.GPUs {
-				unhealthy[gpu] = true
-			}
+			m.recoveryFailures[key] = a
+		}
+	}
+	m.recomputeUnhealthyGPUsLocked()
+	return nil
+}
+
+func (m *Manager) recomputeUnhealthyGPUsLocked() {
+	unhealthy := make(map[string]bool)
+	for _, a := range m.recoveryFailures {
+		for _, gpu := range a.GPUs {
+			unhealthy[gpu] = true
 		}
 	}
 	m.unhealthyGPUs.Store(&unhealthy)
-	return nil
+}
+
+// Generation returns the current monotonic allocation generation counter.
+func (m *Manager) Generation() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.generation
 }
 
 func (m *Manager) serverNamesLocked(ctx context.Context) ([]string, error) {
@@ -399,14 +418,17 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 	m.generation++
 	a.Version = StateVersion
 	m.allocations[a.Namespace] = a
+	m.allocGen[a.Namespace] = m.generation
 	if err := m.save(); err != nil {
 		delete(m.allocations, a.Namespace)
+		delete(m.allocGen, a.Namespace)
 		return false, err
 	}
 
 	servers, err := m.serverNamesLocked(ctx)
 	if err != nil {
 		delete(m.allocations, a.Namespace)
+		delete(m.allocGen, a.Namespace)
 		_ = m.save()
 		return false, err
 	}
@@ -429,6 +451,9 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 				cleanupErr = errors.Join(cleanupErr, err)
 			}
 		}
+		if err := m.removeCDILocked(a.Namespace); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
 		if cleanupErr != nil {
 			a.Prepared = false
 			a.CleanupPending = true
@@ -437,6 +462,7 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 			return false, errors.Join(origErr, cleanupErr)
 		}
 		delete(m.allocations, a.Namespace)
+		delete(m.allocGen, a.Namespace)
 		_ = m.save()
 		return false, origErr
 	}
@@ -518,17 +544,39 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 
 // Reconcile releases allocations for deleted pods and retries pending cleanups.
 func (m *Manager) Reconcile(ctx context.Context, livePods map[string]bool) error {
+	return m.ReconcileSnapshot(ctx, livePods, m.Generation())
+}
+
+// ReconcileSnapshot releases allocations committed at or before maxGen whose pods are no longer
+// in livePods, retries pending cleanups, and clears resolved recovery failures.
+func (m *Manager) ReconcileSnapshot(ctx context.Context, livePods map[string]bool, maxGen uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	var reconcileErr error
 	for key, a := range m.allocations {
-		if !livePods[a.PodUID] || a.CleanupPending {
+		if a.CleanupPending || (!livePods[a.PodUID] && m.allocGen[key] <= maxGen) {
 			if err := m.releaseLocked(ctx, key); err != nil {
+				m.recoveryFailures[key] = a
+				reconcileErr = errors.Join(reconcileErr, err)
+			} else {
+				delete(m.recoveryFailures, key)
+			}
+			continue
+		}
+		if _, hadFailure := m.recoveryFailures[key]; hadFailure && livePods[a.PodUID] && a.Prepared {
+			var err error
+			if err = m.checkLocked(ctx, a); err == nil {
+				err = m.publishCDILocked(a)
+			}
+			if err == nil {
+				delete(m.recoveryFailures, key)
+			} else {
 				reconcileErr = errors.Join(reconcileErr, err)
 			}
 		}
 	}
+	m.recomputeUnhealthyGPUsLocked()
 	return reconcileErr
 }
 
@@ -585,9 +633,21 @@ func (m *Manager) releaseLocked(ctx context.Context, key string) error {
 		_ = m.save()
 		return cleanupErr
 	}
-	_ = m.removeCDILocked(a.Namespace)
+	if err := m.removeCDILocked(a.Namespace); err != nil {
+		a.CleanupPending = true
+		m.allocations[key] = a
+		_ = m.save()
+		return fmt.Errorf("remove CDI spec %s: %w", a.Namespace, err)
+	}
 	delete(m.allocations, key)
-	return m.save()
+	if err := m.save(); err != nil {
+		a.CleanupPending = true
+		m.allocations[key] = a
+		return fmt.Errorf("save allocation state after release: %w", err)
+	}
+	delete(m.allocGen, key)
+	delete(m.recoveryFailures, key)
+	return nil
 }
 
 func (m *Manager) publishCDILocked(a Allocation) error {

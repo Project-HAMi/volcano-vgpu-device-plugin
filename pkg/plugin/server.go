@@ -102,9 +102,10 @@ type nvidiaDevicePlugin struct {
 
 	imexChannels imex.Channels
 
-	mps     mpsOptions
-	mpsv3   *mpsv3.Allocator
-	mpsv3WG sync.WaitGroup
+	mps         mpsOptions
+	mpsv3       *mpsv3.Allocator
+	mpsv3Cancel context.CancelFunc
+	mpsv3WG     sync.WaitGroup
 
 	migCurrent config.MigPartedSpec
 
@@ -231,8 +232,10 @@ func (plugin *nvidiaDevicePlugin) Start(kubeletSocket string) error {
 		return err
 	}
 	if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
+		reconcileCtx, cancel := context.WithCancel(plugin.ctx)
+		plugin.mpsv3Cancel = cancel
 		plugin.mpsv3WG.Add(1)
-		go plugin.reconcileMPSV3(plugin.stop)
+		go plugin.reconcileMPSV3(reconcileCtx)
 	}
 	klog.Infof("Starting to serve '%s' on %s", plugin.rm.Resource(), plugin.socket)
 
@@ -290,6 +293,9 @@ func (plugin *nvidiaDevicePlugin) Stop() error {
 		return err
 	}
 	plugin.cleanup()
+	if plugin.mpsv3Cancel != nil {
+		plugin.mpsv3Cancel()
+	}
 	plugin.mpsv3WG.Wait()
 	if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
 		plugin.mpsv3.Manager().Close()
@@ -318,18 +324,26 @@ func listNodePodUIDs(ctx context.Context) (map[string]bool, error) {
 	return livePods, nil
 }
 
-func (plugin *nvidiaDevicePlugin) reconcileMPSV3(stop <-chan interface{}) {
+func (plugin *nvidiaDevicePlugin) reconcileMPSV3(ctx context.Context) {
 	defer plugin.mpsv3WG.Done()
 	for {
-		if !sleepUnlessStopped(stop, 30*time.Second) {
+		timer := time.NewTimer(30 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
 			return
 		}
-		livePods, err := listNodePodUIDs(plugin.ctx)
+		snapGen := plugin.mpsv3.Manager().Generation()
+		livePods, err := listNodePodUIDs(ctx)
 		if err != nil {
 			klog.Warningf("MPS v3 reconciliation skipped, failed to list pods: %v", err)
 			continue
 		}
-		if err := plugin.mpsv3.Manager().Reconcile(plugin.ctx, livePods); err != nil {
+		if err := plugin.mpsv3.Manager().ReconcileSnapshot(ctx, livePods, snapGen); err != nil {
 			klog.Warningf("MPS v3 reconciliation error: %v", err)
 		}
 	}
@@ -535,12 +549,15 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 				return nil, fmt.Errorf("failed to get allocate response: %v", err)
 			}
 
+			var mpsv3NS string
+			var mpsv3Created bool
 			if config.Mode == mpsv3.OperatingModeMPSV3 {
 				if plugin.mpsv3 == nil {
 					util.PodAllocationFailed(nodeName, current)
 					return &pluginapi.AllocateResponse{}, errors.New("MPS v3 allocator is not initialized")
 				}
-				if err := plugin.mpsv3.Allocate(ctx, current, currentCtr, devreq, response); err != nil {
+				mpsv3NS, mpsv3Created, err = plugin.mpsv3.AllocateWithStatus(ctx, current, currentCtr, devreq, response)
+				if err != nil {
 					klog.Errorln("MPS v3 allocate failed", err.Error())
 					if mpsv3.IsTerminal(err) {
 						util.PodAllocationFailed(nodeName, current)
@@ -607,6 +624,11 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 
 			if err := util.EraseNextDeviceTypeFromAnnotation(util.NvidiaGPUDevice, *current); err != nil {
 				klog.Errorln("Erase annotation failed", err.Error())
+				if config.Mode == mpsv3.OperatingModeMPSV3 && mpsv3Created && mpsv3NS != "" {
+					if rErr := plugin.mpsv3.Manager().Release(ctx, mpsv3NS); rErr != nil {
+						klog.Errorf("Failed to roll back MPS v3 allocation %s after annotation erase error: %v", mpsv3NS, rErr)
+					}
+				}
 				util.PodAllocationFailed(nodeName, current)
 				return &pluginapi.AllocateResponse{}, err
 			}
