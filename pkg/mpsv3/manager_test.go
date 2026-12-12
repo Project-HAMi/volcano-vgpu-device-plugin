@@ -31,12 +31,17 @@ type mockDaemonRunner struct {
 	mu           sync.Mutex
 	commands     [][]string
 	servers      []string
+	timeslice    string
+	yieldLevel   string
 	failContains string
+	failAll      []string
 }
 
 func newMockDaemonRunner() *mockDaemonRunner {
 	return &mockDaemonRunner{
-		servers: []string{},
+		servers:    []string{},
+		timeslice:  "default",
+		yieldLevel: "1",
 	}
 }
 
@@ -45,8 +50,14 @@ func (m *mockDaemonRunner) Run(ctx context.Context, args ...string) (string, err
 	defer m.mu.Unlock()
 	m.commands = append(m.commands, args)
 
-	if m.failContains != "" && strings.Contains(strings.Join(args, " "), m.failContains) {
+	joined := strings.Join(args, " ")
+	if m.failContains != "" && strings.Contains(joined, m.failContains) {
 		return "", fmt.Errorf("injected error for %s", m.failContains)
+	}
+	for _, pat := range m.failAll {
+		if strings.Contains(joined, pat) {
+			return "", fmt.Errorf("injected error for %s", pat)
+		}
 	}
 
 	if len(args) == 0 {
@@ -57,7 +68,21 @@ func (m *mockDaemonRunner) Run(ctx context.Context, args ...string) (string, err
 	switch cmd {
 	case "compute-policy":
 		if len(args) >= 3 && args[1] == "get" && args[2] == "timeslice" {
-			return "default", nil
+			return m.timeslice, nil
+		}
+		if len(args) >= 3 && args[1] == "get" && args[2] == "timeslice-yield-level" {
+			return m.yieldLevel, nil
+		}
+		if len(args) >= 3 && args[1] == "set" {
+			for _, arg := range args[2:] {
+				if v, ok := strings.CutPrefix(arg, "--timeslice="); ok {
+					m.timeslice = v
+				}
+				if v, ok := strings.CutPrefix(arg, "--timeslice-yield-level="); ok {
+					m.yieldLevel = v
+				}
+			}
+			return "", nil
 		}
 	case "server":
 		if len(args) >= 2 {
@@ -358,5 +383,230 @@ func TestManagerReleasePendingCleanup(t *testing.T) {
 	saved, ok := mgr.allocations[alloc.Namespace]
 	if !ok || !saved.CleanupPending {
 		t.Errorf("expected allocation to remain with CleanupPending=true, got ok=%v, saved=%+v", ok, saved)
+	}
+}
+
+func TestManagerRecoverTimesliceAndOwnership(t *testing.T) {
+	yield := 2
+	t.Run("unowned server blocks before compute-policy set", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		mock := newMockDaemonRunner()
+		mock.servers = []string{"srv_foreign"}
+		mgr := NewManager(
+			WithRoot(filepath.Join(tmpDir, "mps-v3")),
+			WithCDIRoot(filepath.Join(tmpDir, "cdi")),
+			WithCommandRunner(mock.Run),
+			WithPolicy(MPSV3NodeConfig{
+				ComputeMode:         ComputeModeServerTimeslice,
+				Timeslice:           "short",
+				TimesliceYieldLevel: &yield,
+			}),
+		)
+		err := mgr.Start(context.Background(), map[string]bool{})
+		if err == nil || !strings.Contains(err.Error(), "unowned MPS server") {
+			t.Fatalf("expected unowned server error, got: %v", err)
+		}
+		for _, cmd := range mock.commands {
+			if len(cmd) >= 2 && cmd[0] == "compute-policy" && cmd[1] == "set" {
+				t.Fatalf("compute-policy set must not be called when unowned server exists: %v", cmd)
+			}
+		}
+	})
+
+	t.Run("uses flags when differing and skips set when matching", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		mock := newMockDaemonRunner()
+		mgr := NewManager(
+			WithRoot(filepath.Join(tmpDir, "mps-v3")),
+			WithCDIRoot(filepath.Join(tmpDir, "cdi")),
+			WithCommandRunner(mock.Run),
+			WithPolicy(MPSV3NodeConfig{
+				ComputeMode:         ComputeModeServerTimeslice,
+				Timeslice:           "short",
+				TimesliceYieldLevel: &yield,
+			}),
+		)
+		if err := mgr.Start(context.Background(), map[string]bool{}); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		defer mgr.Close()
+
+		var sawTimesliceFlag, sawYieldFlag bool
+		for _, cmd := range mock.commands {
+			if len(cmd) >= 3 && cmd[0] == "compute-policy" && cmd[1] == "set" {
+				if slices.Contains(cmd, "--timeslice=short") {
+					sawTimesliceFlag = true
+				}
+				if slices.Contains(cmd, "--timeslice-yield-level=2") {
+					sawYieldFlag = true
+				}
+			}
+		}
+		if !sawTimesliceFlag || !sawYieldFlag {
+			t.Fatalf("expected --timeslice=short and --timeslice-yield-level=2 flags, got commands: %v", mock.commands)
+		}
+
+		// Re-run Recover when daemon policy already matches: no set commands should be issued
+		mock.commands = nil
+		if err := mgr.Recover(context.Background(), map[string]bool{}); err != nil {
+			t.Fatalf("second Recover failed: %v", err)
+		}
+		for _, cmd := range mock.commands {
+			if len(cmd) >= 2 && cmd[0] == "compute-policy" && cmd[1] == "set" {
+				t.Fatalf("expected no compute-policy set when policy matches, got: %v", cmd)
+			}
+		}
+	})
+}
+
+func TestManagerPinnedMemoryLimit(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "mp")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	mock := newMockDaemonRunner()
+	mgr := NewManager(
+		WithRoot(filepath.Join(tmpDir, "mps-v3")),
+		WithCDIRoot(filepath.Join(tmpDir, "cdi")),
+		WithCommandRunner(mock.Run),
+		WithPolicy(MPSV3NodeConfig{ComputeMode: ComputeModeNamespaceCap}),
+	)
+	ctx := context.Background()
+	if err := mgr.Start(ctx, map[string]bool{}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer mgr.Close()
+
+	alloc := Allocation{
+		ComputeMode: ComputeModeNamespaceCap,
+		PodUID:      "pod-mem",
+		Container:   "ctr-mem",
+		GPUs:        []string{"GPU-1"},
+		Memory:      4096,
+		Percent:     50,
+	}
+	alloc.Server = alloc.ServerName()
+	alloc.Namespace = HashName("ns", alloc.PodUID+"/"+alloc.Container)
+
+	if _, err := mgr.Ensure(ctx, alloc); err != nil {
+		t.Fatalf("Ensure failed: %v", err)
+	}
+
+	found := false
+	for _, cmd := range mock.commands {
+		if len(cmd) >= 2 && cmd[0] == "namespace" && cmd[1] == "set" && slices.Contains(cmd, "--pinned-memory-limit=4096M") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected --pinned-memory-limit=4096M in namespace set commands, got: %v", mock.commands)
+	}
+}
+
+func TestManagerBlockMixingStaticSMAndPercentage(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "mp")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	mock := newMockDaemonRunner()
+	mgr := NewManager(
+		WithRoot(filepath.Join(tmpDir, "mps-v3")),
+		WithCDIRoot(filepath.Join(tmpDir, "cdi")),
+		WithCommandRunner(mock.Run),
+		WithPolicy(MPSV3NodeConfig{ComputeMode: ComputeModeNamespaceCap}),
+		WithGeometry(map[string]MPSV3Geometry{
+			"GPU-1": {SMs: 108, Chunk: 2},
+		}),
+	)
+	ctx := context.Background()
+	if err := mgr.Start(ctx, map[string]bool{}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer mgr.Close()
+
+	pctAlloc := Allocation{
+		ComputeMode: ComputeModeNamespaceCap,
+		PodUID:      "pod-pct",
+		Container:   "ctr-pct",
+		GPUs:        []string{"GPU-1"},
+		Memory:      2048,
+		Percent:     50,
+	}
+	pctAlloc.Server = pctAlloc.ServerName()
+	pctAlloc.Namespace = HashName("ns", pctAlloc.PodUID+"/"+pctAlloc.Container)
+	if _, err := mgr.Ensure(ctx, pctAlloc); err != nil {
+		t.Fatalf("Ensure percentage allocation failed: %v", err)
+	}
+
+	smAlloc := Allocation{
+		ComputeMode: ComputeModeNamespaceCap,
+		PodUID:      "pod-sm",
+		Container:   "ctr-sm",
+		GPUs:        []string{"GPU-1"},
+		Memory:      2048,
+		Percent:     19,
+		SMCount:     20,
+	}
+	smAlloc.Server = smAlloc.ServerName()
+	smAlloc.Namespace = HashName("ns", smAlloc.PodUID+"/"+smAlloc.Container)
+	_, err = mgr.Ensure(ctx, smAlloc)
+	if err == nil || !strings.Contains(err.Error(), "cannot mix static SM and percentage") {
+		t.Fatalf("expected error blocking mixing static SM and percentage on same GPU, got: %v", err)
+	}
+}
+
+func TestManagerRollbackFailureRetainsPendingCleanup(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "mp")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	root := filepath.Join(tmpDir, "mps-v3")
+	mock := newMockDaemonRunner()
+	mock.failAll = []string{"namespace set", "namespace delete"}
+
+	mgr := NewManager(
+		WithRoot(root),
+		WithCDIRoot(filepath.Join(tmpDir, "cdi")),
+		WithCommandRunner(mock.Run),
+		WithPolicy(MPSV3NodeConfig{ComputeMode: ComputeModeNamespaceCap}),
+	)
+	ctx := context.Background()
+	if err := mgr.Start(ctx, map[string]bool{}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer mgr.Close()
+
+	alloc := Allocation{
+		ComputeMode: ComputeModeNamespaceCap,
+		PodUID:      "pod-rb-fail",
+		Container:   "ctr-rb-fail",
+		GPUs:        []string{"GPU-1"},
+		Memory:      1024,
+		Percent:     50,
+	}
+	alloc.Server = alloc.ServerName()
+	alloc.Namespace = HashName("ns", alloc.PodUID+"/"+alloc.Container)
+
+	if _, err := mgr.Ensure(ctx, alloc); err == nil {
+		t.Fatalf("expected Ensure to fail")
+	}
+
+	saved, ok := mgr.allocations[alloc.Namespace]
+	if !ok || !saved.CleanupPending || saved.Prepared {
+		t.Fatalf("expected pending cleanup allocation retained, got ok=%v, saved=%+v", ok, saved)
+	}
+
+	// Verify persisted on disk
+	mgr2 := NewManager(WithRoot(root))
+	if err := mgr2.load(); err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	reloaded, ok := mgr2.allocations[alloc.Namespace]
+	if !ok || !reloaded.CleanupPending {
+		t.Fatalf("expected persisted CleanupPending=true allocation, got ok=%v, reloaded=%+v", ok, reloaded)
 	}
 }

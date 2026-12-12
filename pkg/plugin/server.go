@@ -37,8 +37,10 @@ import (
 	"volcano.sh/k8s-device-plugin/pkg/cdi"
 	"volcano.sh/k8s-device-plugin/pkg/config"
 	"volcano.sh/k8s-device-plugin/pkg/imex"
+	"volcano.sh/k8s-device-plugin/pkg/mpsv3"
 	"volcano.sh/k8s-device-plugin/pkg/rm"
 	"volcano.sh/k8s-device-plugin/pkg/util"
+	"volcano.sh/k8s-device-plugin/pkg/util/client"
 	"volcano.sh/k8s-device-plugin/pkg/util/nodelock"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -47,6 +49,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
@@ -98,7 +101,8 @@ type nvidiaDevicePlugin struct {
 
 	imexChannels imex.Channels
 
-	mps mpsOptions
+	mps   mpsOptions
+	mpsv3 *mpsv3.Allocator
 
 	migCurrent config.MigPartedSpec
 
@@ -114,6 +118,11 @@ func (o *options) devicePluginForResource(ctx context.Context, resourceManager r
 		return nil, err
 	}
 
+	var mpsv3Alloc *mpsv3.Allocator
+	if resourceManager.Resource() == spec.ResourceName(util.ResourceName) && config.Mode == mpsv3.OperatingModeMPSV3 {
+		mpsv3Alloc = mpsv3.NewAllocator(mpsv3.NewManager())
+	}
+
 	plugin := nvidiaDevicePlugin{
 		ctx:                  ctx,
 		rm:                   resourceManager,
@@ -125,7 +134,8 @@ func (o *options) devicePluginForResource(ctx context.Context, resourceManager r
 
 		imexChannels: o.imexChannels,
 
-		mps: mpsOptions,
+		mps:   mpsOptions,
+		mpsv3: mpsv3Alloc,
 
 		socket: getPluginSocketPath(resourceManager.Resource()),
 		// These will be reinitialized every
@@ -184,6 +194,28 @@ func (plugin *nvidiaDevicePlugin) Start(kubeletSocket string) error {
 	if err := plugin.mps.waitForDaemon(); err != nil {
 		plugin.cleanup()
 		return fmt.Errorf("error waiting for MPS daemon: %w", err)
+	}
+
+	if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
+		livePods := make(map[string]bool)
+		if kubeClient := client.GetClient(); kubeClient != nil {
+			nodeName := os.Getenv("NODE_NAME")
+			listOpts := metav1.ListOptions{}
+			if nodeName != "" {
+				listOpts.FieldSelector = "spec.nodeName=" + nodeName
+			}
+			if podList, err := kubeClient.CoreV1().Pods("").List(plugin.ctx, listOpts); err == nil {
+				for _, p := range podList.Items {
+					livePods[string(p.UID)] = true
+				}
+			} else {
+				klog.Warningf("Failed to list pods for MPS v3 recovery: %v", err)
+			}
+		}
+		if err := plugin.mpsv3.Manager().Start(plugin.ctx, livePods); err != nil {
+			plugin.cleanup()
+			return fmt.Errorf("error starting MPS v3 manager: %w", err)
+		}
 	}
 
 	if err := plugin.Serve(); err != nil {
@@ -245,6 +277,9 @@ func (plugin *nvidiaDevicePlugin) Stop() error {
 	plugin.server.Stop()
 	if err := os.Remove(plugin.socket); err != nil && !os.IsNotExist(err) {
 		return err
+	}
+	if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
+		plugin.mpsv3.Manager().Close()
 	}
 	plugin.cleanup()
 	return nil
@@ -456,7 +491,17 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 				return &pluginapi.AllocateResponse{}, err
 			}
 
-			if config.Mode != "mig" {
+			if config.Mode == mpsv3.OperatingModeMPSV3 {
+				if plugin.mpsv3 == nil {
+					util.PodAllocationFailed(nodeName, current)
+					return &pluginapi.AllocateResponse{}, errors.New("MPS v3 allocator is not initialized")
+				}
+				if err := plugin.mpsv3.Allocate(ctx, current, currentCtr, devreq, response); err != nil {
+					klog.Errorln("MPS v3 allocate failed", err.Error())
+					util.PodAllocationFailed(nodeName, current)
+					return &pluginapi.AllocateResponse{}, err
+				}
+			} else if config.Mode != "mig" {
 				for i, dev := range devreq {
 					limitKey := fmt.Sprintf("CUDA_DEVICE_MEMORY_LIMIT_%v", i)
 					response.Envs[limitKey] = fmt.Sprintf("%vm", dev.Usedmem*int32(config.GPUMemoryFactor))

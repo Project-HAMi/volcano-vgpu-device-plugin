@@ -256,18 +256,9 @@ func (m *Manager) Recover(ctx context.Context, livePods map[string]bool) error {
 			return fmt.Errorf("MPS allocation %s uses a different compute mode; drain the node first", a.Namespace)
 		}
 	}
-	if _, err := m.run(ctx, "compute-policy", "get", "timeslice"); err != nil {
+	currentTimeslice, err := m.run(ctx, "compute-policy", "get", "timeslice")
+	if err != nil {
 		return fmt.Errorf("cannot connect to externally managed r620 MPS daemon at %s: %w", filepath.Join(m.root, "pipe"), err)
-	}
-	if m.policy.ComputeMode == ComputeModeServerTimeslice {
-		if _, err := m.run(ctx, "compute-policy", "set", "timeslice", m.policy.Timeslice); err != nil {
-			return fmt.Errorf("set MPS timeslice %s: %w", m.policy.Timeslice, err)
-		}
-		if m.policy.TimesliceYieldLevel != nil {
-			if _, err := m.run(ctx, "compute-policy", "set", "timeslice-yield-level", strconv.Itoa(*m.policy.TimesliceYieldLevel)); err != nil {
-				return fmt.Errorf("set MPS timeslice yield level %d: %w", *m.policy.TimesliceYieldLevel, err)
-			}
-		}
 	}
 	names, err := m.serverNamesLocked(ctx)
 	if err != nil {
@@ -280,6 +271,22 @@ func (m *Manager) Recover(ctx context.Context, livePods map[string]bool) error {
 	for _, name := range names {
 		if !owned[name] {
 			return fmt.Errorf("unowned MPS server %s in daemon; drain the node first", name)
+		}
+	}
+	if m.policy.ComputeMode == ComputeModeServerTimeslice {
+		if strings.TrimSpace(currentTimeslice) != m.policy.Timeslice {
+			if _, err := m.run(ctx, "compute-policy", "set", "--timeslice="+m.policy.Timeslice); err != nil {
+				return fmt.Errorf("set MPS timeslice %s: %w", m.policy.Timeslice, err)
+			}
+		}
+		if m.policy.TimesliceYieldLevel != nil {
+			wantYield := strconv.Itoa(*m.policy.TimesliceYieldLevel)
+			currentYield, yErr := m.run(ctx, "compute-policy", "get", "timeslice-yield-level")
+			if yErr != nil || strings.TrimSpace(currentYield) != wantYield {
+				if _, err := m.run(ctx, "compute-policy", "set", "--timeslice-yield-level="+wantYield); err != nil {
+					return fmt.Errorf("set MPS timeslice yield level %d: %w", *m.policy.TimesliceYieldLevel, err)
+				}
+			}
 		}
 	}
 	unhealthy := make(map[string]bool)
@@ -351,20 +358,39 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 		return false, fmt.Errorf("MPS allocation %s already exists with different limits", a.Namespace)
 	}
 
+	if a.Memory <= 0 {
+		return false, fmt.Errorf("MPS allocation memory must be positive, got %d", a.Memory)
+	}
+
 	// Validate socket path length: Linux Unix domain socket limit is 108 bytes
 	socketPath := filepath.Join(m.root, "pipe", a.Server, a.Namespace, "control")
 	if len(socketPath) >= 104 {
 		return false, fmt.Errorf("MPS namespace socket path too long (%d chars): %s", len(socketPath), socketPath)
 	}
 
+	// Block mixing static SM and percentage pods on the same GPU
+	for otherKey, other := range m.allocations {
+		if otherKey == a.Namespace || other.CleanupPending {
+			continue
+		}
+		if (a.SMCount > 0) != (other.SMCount > 0) {
+			for _, gpu := range a.GPUs {
+				if slices.Contains(other.GPUs, gpu) {
+					return false, fmt.Errorf("cannot mix static SM and percentage MPS allocations on GPU %s", gpu)
+				}
+			}
+		}
+	}
+
 	// Validate SM policy against known GPU geometries before persisting intent
 	if a.SMCount > 0 {
 		for _, gpu := range a.GPUs {
 			geom, ok := m.geometry[gpu]
-			if ok {
-				if err := a.SMPolicy.Validate(geom, a.SMCount); err != nil {
-					return false, fmt.Errorf("invalid MPS v3 SM policy on %s: %w", gpu, err)
-				}
+			if !ok {
+				return false, fmt.Errorf("missing MPS SM geometry for GPU %s", gpu)
+			}
+			if err := a.SMPolicy.Validate(geom, a.SMCount); err != nil {
+				return false, fmt.Errorf("invalid MPS v3 SM policy on %s: %w", gpu, err)
 			}
 		}
 	}
@@ -387,14 +413,28 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 	serverExists := slices.Contains(servers, a.Server)
 
 	rollback := func(origErr error) (bool, error) {
-		_, _ = m.run(ctx, "namespace", "delete", a.Namespace, "--server="+a.Server)
+		var cleanupErr error
+		if _, err := m.run(ctx, "namespace", "delete", a.Namespace, "--server="+a.Server); err != nil && !strings.Contains(err.Error(), "not found") {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
 		if a.SMCount > 0 {
 			for _, gpu := range a.GPUs {
-				_, _ = m.run(ctx, "sm-partition", "delete", a.PartitionName(gpu), "--server="+a.Server, "--device="+gpu)
+				if _, err := m.run(ctx, "sm-partition", "delete", a.PartitionName(gpu), "--server="+a.Server, "--device="+gpu); err != nil && !strings.Contains(err.Error(), "not found") {
+					cleanupErr = errors.Join(cleanupErr, err)
+				}
 			}
 		}
 		if !serverExists {
-			_, _ = m.run(ctx, "server", "delete", a.Server)
+			if _, err := m.run(ctx, "server", "delete", a.Server); err != nil && !strings.Contains(err.Error(), "not found") {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
+		}
+		if cleanupErr != nil {
+			a.Prepared = false
+			a.CleanupPending = true
+			m.allocations[a.Namespace] = a
+			_ = m.save()
+			return false, errors.Join(origErr, cleanupErr)
 		}
 		delete(m.allocations, a.Namespace)
 		_ = m.save()
@@ -422,7 +462,15 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 	if a.SMCount > 0 || a.ComputeMode == ComputeModeServerTimeslice {
 		activePercent = 100
 	}
-	if _, err := m.run(ctx, "namespace", "set", a.Namespace, "--server="+a.Server, "--active-thread-percentage="+strconv.FormatInt(activePercent, 10)); err != nil {
+	nsArgs := []string{
+		"namespace", "set", a.Namespace,
+		"--server=" + a.Server,
+		"--active-thread-percentage=" + strconv.FormatInt(activePercent, 10),
+	}
+	if a.Memory > 0 {
+		nsArgs = append(nsArgs, "--pinned-memory-limit="+strconv.FormatInt(a.Memory, 10)+"M")
+	}
+	if _, err := m.run(ctx, nsArgs...); err != nil {
 		return rollback(err)
 	}
 

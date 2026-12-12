@@ -24,6 +24,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
+	"volcano.sh/k8s-device-plugin/pkg/config"
 	"volcano.sh/k8s-device-plugin/pkg/util"
 )
 
@@ -110,7 +111,14 @@ func (a *Allocator) Allocate(ctx context.Context, pod *v1.Pod, ctr v1.Container,
 		}
 	}
 
-	memMiB := int64(devs[0].Usedmem)
+	factor := int64(config.GPUMemoryFactor)
+	if factor <= 0 {
+		factor = 1
+	}
+	memMiB := int64(devs[0].Usedmem) * factor
+	if memMiB <= 0 {
+		return fmt.Errorf("MPS v3 allocation requires positive memory request, got %d", memMiB)
+	}
 
 	alloc := Allocation{
 		ComputeMode: mode,
