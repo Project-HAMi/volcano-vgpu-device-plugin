@@ -39,7 +39,7 @@ RUN go build -ldflags="-s -w" -o volcano-vgpu-device-plugin ./cmd/vgpu
 RUN go build -ldflags="-s -w" -o volcano-vgpu-monitor ./cmd/vgpu-monitor
 RUN go build -ldflags="-s -w" -o /go/bin/nvidia-mig-parted github.com/NVIDIA/mig-parted/cmd/nvidia-mig-parted
 
-FROM nvidia/cuda:13.5.0-cudnn-devel-ubi8@sha256:25ec0bcb3b5bfaf567a105e07268ef685ef81e0a02c79142f4fea3e32d11a7f3 AS nvidia_builder
+FROM nvidia/cuda:13.5.1-cudnn-devel-ubi8@sha256:c5697e79fcd32d0fd31fe52d22cc14a7beba972d34925afaacb45f4cb4dfecba AS nvidia_builder
 RUN dnf --disablerepo=cuda install -y cmake git && dnf clean all
 COPY ./libvgpu /libvgpu
 WORKDIR /libvgpu
