@@ -53,7 +53,7 @@ type Manager struct {
 	allocations      map[string]Allocation
 	geometry         map[string]MPSV3Geometry
 	healthy          atomic.Bool
-	incompatibleGPUs map[string]bool
+	incompatibleGPUs atomic.Pointer[map[string]bool]
 	unhealthyGPUs    atomic.Pointer[map[string]bool]
 	recoveryFailures map[string]Allocation
 	allocGen         map[string]uint64
@@ -118,7 +118,6 @@ func NewManager(opts ...ManagerOption) *Manager {
 		cdiRoot:          cdiRoot,
 		allocations:      make(map[string]Allocation),
 		geometry:         make(map[string]MPSV3Geometry),
-		incompatibleGPUs: make(map[string]bool),
 		recoveryFailures: make(map[string]Allocation),
 		allocGen:         make(map[string]uint64),
 		policy:           MPSV3NodeConfig{ComputeMode: ComputeModeNamespaceCap},
@@ -698,14 +697,17 @@ func (m *Manager) checkLocked(ctx context.Context, a Allocation) error {
 }
 
 func (m *Manager) gpuHealthyLocked(gpu string) bool {
+	incompat := m.incompatibleGPUs.Load()
 	unhealthy := m.unhealthyGPUs.Load()
-	return m.healthy.Load() && !m.incompatibleGPUs[gpu] && (unhealthy == nil || !(*unhealthy)[gpu])
+	return m.healthy.Load() &&
+		(incompat == nil || !(*incompat)[gpu]) &&
+		(unhealthy == nil || !(*unhealthy)[gpu])
 }
 
 // GPUHealthy returns true if the specified GPU is reported healthy by MPS v3.
+// Reads atomic health snapshots without acquiring Manager.mu so health publication
+// never blocks on daemon operations.
 func (m *Manager) GPUHealthy(gpu string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	return m.gpuHealthyLocked(gpu)
 }
 
@@ -713,5 +715,10 @@ func (m *Manager) GPUHealthy(gpu string) bool {
 func (m *Manager) SetGPUUnhealthyForTest(gpu string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.incompatibleGPUs[gpu] = true
+	next := make(map[string]bool)
+	if cur := m.incompatibleGPUs.Load(); cur != nil {
+		maps.Copy(next, *cur)
+	}
+	next[gpu] = true
+	m.incompatibleGPUs.Store(&next)
 }
