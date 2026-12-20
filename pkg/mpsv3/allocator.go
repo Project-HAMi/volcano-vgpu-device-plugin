@@ -111,8 +111,11 @@ func (a *Allocator) AllocateWithStatus(ctx context.Context, pod *v1.Pod, ctr v1.
 	if sms > 0 && len(gpus) > 0 {
 		if geom, ok := a.manager.Geometry(gpus[0]); ok {
 			pct, pErr := geom.Percent(sms)
-			if pErr == nil {
-				percent = pct
+			if pErr != nil {
+				return "", false, &TerminalError{Err: pErr}
+			}
+			if pct != percent {
+				return "", false, &TerminalError{Err: fmt.Errorf("pod vgpu-cores %d does not match MPS v3 SM charge %d%% for %d SMs", percent, pct, sms)}
 			}
 		}
 	}

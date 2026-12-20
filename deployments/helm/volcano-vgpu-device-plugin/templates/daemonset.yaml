@@ -108,9 +108,22 @@ spec:
         - name: MOFED_ENABLED
           value: "false"
         {{- end }}
-        {{- if .Values.mpsv3.root }}
+        {{- if .Values.mpsv3.enabled }}
+        {{- $mpsv3Root := .Values.mpsv3.root | default "/var/run/hami/mps-v3" }}
         - name: HAMI_MPS_V3_ROOT
-          value: {{ .Values.mpsv3.root | quote }}
+          value: {{ $mpsv3Root | quote }}
+        {{- if .Values.mpsv3.computeMode }}
+        - name: HAMI_MPS_V3_COMPUTE_MODE
+          value: {{ .Values.mpsv3.computeMode | quote }}
+        {{- end }}
+        {{- if .Values.mpsv3.timeslice }}
+        - name: HAMI_MPS_V3_TIMESLICE
+          value: {{ .Values.mpsv3.timeslice | quote }}
+        {{- end }}
+        {{- if ne (.Values.mpsv3.timesliceYieldLevel | default "" | toString) "" }}
+        - name: HAMI_MPS_V3_TIMESLICE_YIELD_LEVEL
+          value: {{ .Values.mpsv3.timesliceYieldLevel | toString | quote }}
+        {{- end }}
         {{- end }}
         securityContext:
           allowPrivilegeEscalation: true
@@ -146,9 +159,10 @@ spec:
         - name: cdi-root
           mountPath: /var/run/cdi
         {{- end }}
-        {{- if .Values.mpsv3.root }}
+        {{- if .Values.mpsv3.enabled }}
+        {{- $mpsv3Root := .Values.mpsv3.root | default "/var/run/hami/mps-v3" }}
         - name: mpsv3-root
-          mountPath: {{ .Values.mpsv3.root }}
+          mountPath: {{ $mpsv3Root | quote }}
         {{- end }}
       {{- if and .Values.monitor.enabled (not .Values.nvmlMock.enabled) }}
       - name: monitor
@@ -256,9 +270,10 @@ spec:
           path: /var/run/cdi
           type: DirectoryOrCreate
       {{- end }}
-      {{- if .Values.mpsv3.root }}
+      {{- if .Values.mpsv3.enabled }}
+      {{- $mpsv3Root := .Values.mpsv3.root | default "/var/run/hami/mps-v3" }}
       - name: mpsv3-root
         hostPath:
-          path: {{ .Values.mpsv3.root }}
+          path: {{ $mpsv3Root | quote }}
           type: DirectoryOrCreate
       {{- end }}

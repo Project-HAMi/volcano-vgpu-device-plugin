@@ -183,8 +183,24 @@ func TestAllocatorStaticSMPercentDerivation(t *testing.T) {
 		},
 	}
 	ctr := v1.Container{Name: "ctr-sm"}
-	devs := util.ContainerDevices{
+	// Mismatched vgpu-cores (50 != 10% SM charge) must be rejected as a terminal error.
+	mismatchDevs := util.ContainerDevices{
 		{UUID: "GPU-1", Usedmem: 2048, Usedcores: 50},
+	}
+	mismatchResp := &pluginapi.ContainerAllocateResponse{
+		Envs: make(map[string]string),
+	}
+	err = allocator.Allocate(ctx, pod, ctr, mismatchDevs, mismatchResp)
+	if err == nil {
+		t.Fatalf("expected Allocate to reject pod whose vgpu-cores differ from SM charge")
+	}
+	if !IsTerminal(err) {
+		t.Errorf("expected terminal error for vgpu-cores mismatch, got %T: %v", err, err)
+	}
+
+	// Matching vgpu-cores (10 == ceiling((10*100)/108)) succeeds.
+	devs := util.ContainerDevices{
+		{UUID: "GPU-1", Usedmem: 2048, Usedcores: 10},
 	}
 	response := &pluginapi.ContainerAllocateResponse{
 		Envs: make(map[string]string),
@@ -195,7 +211,6 @@ func TestAllocatorStaticSMPercentDerivation(t *testing.T) {
 		t.Fatalf("Allocate failed: %v", err)
 	}
 
-	// Verify percent derived from geometry with ceiling division: (10*100 + 108 - 1) / 108 = 10
 	ns := HashName("ns", "uid-sm-123/ctr-sm")
 	alloc := mgr.allocations[ns]
 	if alloc.Percent != 10 {

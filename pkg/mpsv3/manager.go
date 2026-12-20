@@ -411,6 +411,13 @@ func (m *Manager) Ensure(ctx context.Context, a Allocation) (created bool, err e
 			if err := a.SMPolicy.Validate(geom, a.SMCount); err != nil {
 				return false, &TerminalError{Err: fmt.Errorf("invalid MPS v3 SM policy on %s: %w", gpu, err)}
 			}
+			charge, err := geom.Percent(a.SMCount)
+			if err != nil {
+				return false, &TerminalError{Err: err}
+			}
+			if charge != a.Percent {
+				return false, &TerminalError{Err: fmt.Errorf("SM allocation compute charge %d%% does not match percent %d%% on GPU %s", charge, a.Percent, gpu)}
+			}
 		}
 	}
 
@@ -700,4 +707,11 @@ func (m *Manager) GPUHealthy(gpu string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.gpuHealthyLocked(gpu)
+}
+
+// SetGPUUnhealthyForTest marks a GPU as incompatible for cross-package health tests.
+func (m *Manager) SetGPUUnhealthyForTest(gpu string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.incompatibleGPUs[gpu] = true
 }

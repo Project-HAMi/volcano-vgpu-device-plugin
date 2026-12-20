@@ -50,6 +50,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -130,6 +131,12 @@ func (o *options) devicePluginForResource(ctx context.Context, resourceManager r
 		geom, gErr := mpsv3.GeometryFromEnv()
 		if gErr != nil {
 			return nil, fmt.Errorf("invalid MPS v3 GPU geometry: %w", gErr)
+		}
+		if len(geom) == 0 {
+			geom, gErr = mpsv3.GeometryFromCUDA()
+			if gErr != nil {
+				return nil, fmt.Errorf("failed to query MPS v3 GPU geometry from CUDA: %w", gErr)
+			}
 		}
 		mgrOpts := []mpsv3.ManagerOption{mpsv3.WithPolicy(policy)}
 		if len(geom) > 0 {
@@ -212,6 +219,20 @@ func (plugin *nvidiaDevicePlugin) Start(kubeletSocket string) error {
 	}
 
 	if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
+		nvmlLib := config.Nvml()
+		if nvmlLib == nil {
+			plugin.cleanup()
+			return fmt.Errorf("MPS v3 requires NVML to verify driver version")
+		}
+		driverVersion, ret := nvmlLib.SystemGetDriverVersion()
+		if ret != nvml.SUCCESS {
+			plugin.cleanup()
+			return fmt.Errorf("failed to query NVIDIA driver version for MPS v3: %v", ret)
+		}
+		if !plugin.mpsv3.Ready(mpsv3.HostCapabilities{DriverVersion: driverVersion}) {
+			plugin.cleanup()
+			return fmt.Errorf("MPS v3 requires NVIDIA driver branch r620, got %q", driverVersion)
+		}
 		livePods, err := listNodePodUIDs(plugin.ctx)
 		if err != nil {
 			plugin.cleanup()
@@ -319,6 +340,9 @@ func listNodePodUIDs(ctx context.Context) (map[string]bool, error) {
 		return nil, err
 	}
 	for _, p := range podList.Items {
+		if p.Status.Phase == v1.PodSucceeded || p.Status.Phase == v1.PodFailed {
+			continue
+		}
 		livePods[string(p.UID)] = true
 	}
 	return livePods, nil
@@ -448,6 +472,13 @@ func (plugin *nvidiaDevicePlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.D
 	if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: plugin.apiDevices(devices)}); err != nil {
 		return err
 	}
+	var mpsTick <-chan time.Time
+	if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		mpsTick = ticker.C
+	}
+	lastHealth := deviceHealthMap(devices)
 	for {
 		select {
 		case <-stop:
@@ -456,12 +487,31 @@ func (plugin *nvidiaDevicePlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.D
 			return s.Context().Err()
 		case <-changed:
 			devices, changed = plugin.deviceSnapshot()
+			lastHealth = deviceHealthMap(devices)
 			if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: plugin.apiDevices(devices)}); err != nil {
 				klog.ErrorS(err, "Failed to send device health update", "resource", plugin.rm.Resource())
 				return err
 			}
+		case <-mpsTick:
+			devices, changed = plugin.deviceSnapshot()
+			nextHealth := deviceHealthMap(devices)
+			if !maps.Equal(lastHealth, nextHealth) {
+				lastHealth = nextHealth
+				if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: plugin.apiDevices(devices)}); err != nil {
+					klog.ErrorS(err, "Failed to send MPS v3 device health update", "resource", plugin.rm.Resource())
+					return err
+				}
+			}
 		}
 	}
+}
+
+func deviceHealthMap(devices []*pluginapi.Device) map[string]string {
+	m := make(map[string]string, len(devices))
+	for _, d := range devices {
+		m[d.ID] = d.Health
+	}
+	return m
 }
 
 // GetPreferredAllocation returns the preferred allocation from the set of devices specified in the request
@@ -561,6 +611,8 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 					klog.Errorln("MPS v3 allocate failed", err.Error())
 					if mpsv3.IsTerminal(err) {
 						util.PodAllocationFailed(nodeName, current)
+					} else if lerr := nodelock.ReleaseNodeLock(nodeName, util.VGPUDeviceName); lerr != nil {
+						klog.Errorf("release node lock failed: %v", lerr)
 					}
 					return &pluginapi.AllocateResponse{}, err
 				}

@@ -169,7 +169,10 @@ cdi:
 
 mpsv3:
   enabled: false
-  root: ""
+  root: "/var/run/hami/mps-v3"
+  computeMode: "namespace-cap"
+  timeslice: ""
+  timesliceYieldLevel: ""
 
 # nvml-mock configuration for testing without real GPUs
 # When enabled, the device-plugin will use the fake NVML library from nvml-mock
