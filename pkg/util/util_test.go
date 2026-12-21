@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"volcano.sh/k8s-device-plugin/pkg/util/client"
 )
 
 const testDeviceConfigCMName = "volcano-vgpu-device-config"
@@ -284,6 +285,32 @@ func TestGetOldestPod(t *testing.T) {
 			}
 			if gotName != tt.want {
 				t.Fatalf("got %q, want %q", gotName, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetPendingPodScopesListToNode(t *testing.T) {
+	for _, node := range []string{"n1", ""} {
+		t.Run("node="+node, func(t *testing.T) {
+			cs := fake.NewClientset()
+			var got k8stesting.ListRestrictions
+			cs.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				got = action.(k8stesting.ListAction).GetListRestrictions()
+				return true, &v1.PodList{}, nil
+			})
+			client.SetClient(cs)
+			t.Cleanup(client.ResetClient)
+
+			if _, err := GetPendingPod(node, 1); err == nil {
+				t.Fatal("expected an error for an empty pod list")
+			}
+			want := ""
+			if node != "" {
+				want = "spec.nodeName=" + node
+			}
+			if got.Fields.String() != want {
+				t.Fatalf("field selector = %q, want %q", got.Fields.String(), want)
 			}
 		})
 	}

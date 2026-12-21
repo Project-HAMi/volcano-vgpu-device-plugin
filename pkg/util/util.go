@@ -58,7 +58,11 @@ func GetNode(nodename string) (*v1.Node, error) {
 }
 
 func GetPendingPod(node string, gpuAmount int) (*v1.Pod, error) {
-	podList, err := client.GetClient().CoreV1().Pods("").List(context.Background(), metav1.ListOptions{})
+	listOptions := metav1.ListOptions{}
+	if node != "" {
+		listOptions.FieldSelector = "spec.nodeName=" + node
+	}
+	podList, err := client.GetClient().CoreV1().Pods("").List(context.Background(), listOptions)
 	if err != nil {
 		return nil, err
 	}
