@@ -559,6 +559,13 @@ func (m *Manager) ReconcileSnapshot(ctx context.Context, livePods map[string]boo
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// A daemon that died or restarted is otherwise only noticed at the next plugin start.
+	if _, err := m.run(ctx, "compute-policy", "get", "timeslice"); err != nil {
+		m.healthy.Store(false)
+		return fmt.Errorf("MPS v3 daemon unreachable: %w", err)
+	}
+	m.healthy.Store(true)
+
 	var reconcileErr error
 	for key, a := range m.allocations {
 		if a.CleanupPending || (!livePods[a.PodUID] && m.allocGen[key] <= maxGen) {
@@ -570,14 +577,16 @@ func (m *Manager) ReconcileSnapshot(ctx context.Context, livePods map[string]boo
 			}
 			continue
 		}
-		if _, hadFailure := m.recoveryFailures[key]; hadFailure && livePods[a.PodUID] && a.Prepared {
-			var err error
-			if err = m.checkLocked(ctx, a); err == nil {
+		if livePods[a.PodUID] && a.Prepared {
+			_, hadFailure := m.recoveryFailures[key]
+			err := m.checkLocked(ctx, a)
+			if err == nil && hadFailure {
 				err = m.publishCDILocked(a)
 			}
 			if err == nil {
 				delete(m.recoveryFailures, key)
 			} else {
+				m.recoveryFailures[key] = a
 				reconcileErr = errors.Join(reconcileErr, err)
 			}
 		}

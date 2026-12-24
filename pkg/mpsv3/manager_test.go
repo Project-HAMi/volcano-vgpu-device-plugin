@@ -704,3 +704,43 @@ func TestManagerReconcileAndPendingMixGuard(t *testing.T) {
 		t.Fatalf("expected 0 allocations after dead-pod Reconcile, got %d", len(mgr.allocations))
 	}
 }
+
+func TestManagerReconcileTracksDaemonHealth(t *testing.T) {
+	// t.TempDir() embeds the test name and overflows the socket path limit.
+	tmpDir, err := os.MkdirTemp("", "mp")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+
+	mock := newMockDaemonRunner()
+	mgr := NewManager(
+		WithRoot(filepath.Join(tmpDir, "mps-v3")),
+		WithCDIRoot(filepath.Join(tmpDir, "cdi")),
+		WithCommandRunner(mock.Run),
+	)
+	ctx := context.Background()
+	if err := mgr.Start(ctx, map[string]bool{}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer mgr.Close()
+
+	a := Allocation{ComputeMode: ComputeModeNamespaceCap, PodUID: "pod-live", Container: "ctr", GPUs: []string{"GPU-1"}, Memory: 1024, Percent: 50}
+	a.Server = a.ServerName()
+	a.Namespace = HashName("ns", a.PodUID+"/"+a.Container)
+	if _, err := mgr.Ensure(ctx, a); err != nil {
+		t.Fatalf("Ensure failed: %v", err)
+	}
+	live := map[string]bool{a.PodUID: true}
+
+	for _, lost := range []string{"compute-policy get", "namespace get"} {
+		mock.failContains = lost
+		if err := mgr.Reconcile(ctx, live); err == nil || mgr.GPUHealthy("GPU-1") {
+			t.Fatalf("%s failing: want reconcile error and unhealthy GPU, got err=%v healthy=%v", lost, err, mgr.GPUHealthy("GPU-1"))
+		}
+		mock.failContains = ""
+		if err := mgr.Reconcile(ctx, live); err != nil || !mgr.GPUHealthy("GPU-1") {
+			t.Fatalf("%s restored: want healthy GPU, got err=%v healthy=%v", lost, err, mgr.GPUHealthy("GPU-1"))
+		}
+	}
+}
