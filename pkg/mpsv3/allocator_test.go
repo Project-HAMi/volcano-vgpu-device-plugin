@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -215,5 +216,18 @@ func TestAllocatorStaticSMPercentDerivation(t *testing.T) {
 	alloc := mgr.allocations[ns]
 	if alloc.Percent != 10 {
 		t.Errorf("expected Percent to be 10, got %d", alloc.Percent)
+	}
+}
+
+func TestAllocatorRejectsUnevenMultiGPURequest(t *testing.T) {
+	allocator := NewAllocator(NewManager())
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid-uneven"}}
+	devs := util.ContainerDevices{
+		{UUID: "GPU-1", Usedmem: 24576, Usedcores: 50},
+		{UUID: "GPU-2", Usedmem: 12288, Usedcores: 50},
+	}
+	err := allocator.Allocate(context.Background(), pod, v1.Container{Name: "c"}, devs, &pluginapi.ContainerAllocateResponse{})
+	if !IsTerminal(err) || !strings.Contains(err.Error(), "same memory and cores") {
+		t.Fatalf("expected a terminal uneven-request error, got %v", err)
 	}
 }

@@ -98,6 +98,11 @@ func (a *Allocator) AllocateWithStatus(ctx context.Context, pod *v1.Pod, ctr v1.
 		if !strings.HasPrefix(d.UUID, "GPU-") {
 			return "", false, &TerminalError{Err: fmt.Errorf("invalid GPU UUID %q for MPS v3", d.UUID)}
 		}
+		// An MPS namespace has one memory limit and one compute share for all its GPUs.
+		if d.Usedmem != devs[0].Usedmem || d.Usedcores != devs[0].Usedcores {
+			return "", false, &TerminalError{Err: fmt.Errorf("MPS v3 needs the same memory and cores on every GPU of a container, got %d MiB/%d%% on %s and %d MiB/%d%% on %s",
+				devs[0].Usedmem, devs[0].Usedcores, devs[0].UUID, d.Usedmem, d.Usedcores, d.UUID)}
+		}
 		if !slices.Contains(gpus, d.UUID) {
 			gpus = append(gpus, d.UUID)
 		}
