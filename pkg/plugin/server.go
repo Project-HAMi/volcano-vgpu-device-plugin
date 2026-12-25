@@ -361,15 +361,19 @@ func (plugin *nvidiaDevicePlugin) reconcileMPSV3(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		snapGen := plugin.mpsv3.Manager().Generation()
-		livePods, err := listNodePodUIDs(ctx)
-		if err != nil {
-			klog.Warningf("MPS v3 reconciliation skipped, failed to list pods: %v", err)
-			continue
-		}
-		if err := plugin.mpsv3.Manager().ReconcileSnapshot(ctx, livePods, snapGen); err != nil {
-			klog.Warningf("MPS v3 reconciliation error: %v", err)
-		}
+		plugin.reconcileMPSV3Once(ctx)
+	}
+}
+
+func (plugin *nvidiaDevicePlugin) reconcileMPSV3Once(ctx context.Context) {
+	snapGen := plugin.mpsv3.Manager().Generation()
+	livePods, err := listNodePodUIDs(ctx)
+	if err != nil {
+		klog.Warningf("MPS v3 reconciliation skipped, failed to list pods: %v", err)
+		return
+	}
+	if err := plugin.mpsv3.Manager().ReconcileSnapshot(ctx, livePods, snapGen); err != nil {
+		klog.Warningf("MPS v3 reconciliation error: %v", err)
 	}
 }
 
@@ -606,6 +610,8 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 					util.PodAllocationFailed(nodeName, current)
 					return &pluginapi.AllocateResponse{}, errors.New("MPS v3 allocator is not initialized")
 				}
+				// A pod deleted since the last reconcile still holds its partition and its sharing mode on the GPU.
+				plugin.reconcileMPSV3Once(ctx)
 				mpsv3NS, mpsv3Created, err = plugin.mpsv3.AllocateWithStatus(ctx, current, currentCtr, devreq, response)
 				if err != nil {
 					klog.Errorln("MPS v3 allocate failed", err.Error())

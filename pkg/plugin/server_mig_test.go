@@ -19,6 +19,8 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -37,6 +39,7 @@ import (
 	spec "volcano.sh/k8s-device-plugin/api/config/v1"
 	"volcano.sh/k8s-device-plugin/pkg/cdi"
 	"volcano.sh/k8s-device-plugin/pkg/config"
+	"volcano.sh/k8s-device-plugin/pkg/mpsv3"
 	"volcano.sh/k8s-device-plugin/pkg/rm"
 	"volcano.sh/k8s-device-plugin/pkg/util"
 	"volcano.sh/k8s-device-plugin/pkg/util/client"
@@ -296,4 +299,60 @@ func TestAllocate_AllocateResponseError_PodAllocationFailed(t *testing.T) {
 	assert.Nil(t, resp)
 
 	assertAllocationFailed(t, fakeClient)
+}
+
+// TestAllocate_MPSV3ReleasesDeletedPodFirst verifies that a pod deleted since the last
+// reconcile does not fail the next allocation with its leftover sharing mode.
+func TestAllocate_MPSV3ReleasesDeletedPodFirst(t *testing.T) {
+	const gpu = "GPU-1"
+	ctx := context.Background()
+	fakeClient := newAllocateFailureClient(t, gpu+",NVIDIA,1024,25:")
+	pod, err := fakeClient.CoreV1().Pods("default").Get(ctx, "test-pod", metav1.GetOptions{})
+	require.NoError(t, err)
+	pod.Annotations[mpsv3.MPSV3SMCountAnnotation] = "20"
+	_, err = fakeClient.CoreV1().Pods("default").Update(ctx, pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	origMode := config.Mode
+	config.Mode = mpsv3.OperatingModeMPSV3
+	t.Cleanup(func() { config.Mode = origMode })
+
+	// t.TempDir() is too long for the MPS socket path.
+	root, err := os.MkdirTemp("", "mp")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	mgr := mpsv3.NewManager(
+		mpsv3.WithRoot(filepath.Join(root, "m")),
+		mpsv3.WithCDIRoot(filepath.Join(root, "cdi")),
+		mpsv3.WithGeometry(map[string]mpsv3.MPSV3Geometry{gpu: {SMs: 82, Chunk: 2}}),
+		mpsv3.WithCommandRunner(func(context.Context, ...string) (string, error) { return "", nil }),
+	)
+	require.NoError(t, mgr.Start(ctx, map[string]bool{"gone": true}))
+	t.Cleanup(mgr.Close)
+	allocator := mpsv3.NewAllocator(mgr)
+	require.NoError(t, allocator.Allocate(ctx,
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "gone"}}, corev1.Container{Name: "c"},
+		util.ContainerDevices{{UUID: gpu, Usedmem: 1024, Usedcores: 50}}, &pluginapi.ContainerAllocateResponse{}))
+
+	plugin := &nvidiaDevicePlugin{
+		rm: &rm.ResourceManagerMock{
+			ResourceFunc:        func() spec.ResourceName { return spec.ResourceName(util.ResourceName) },
+			ValidateRequestFunc: func(rm.AnnotatedIDs) error { return nil },
+		},
+		config: &spec.Config{Flags: spec.Flags{CommandLineFlags: spec.CommandLineFlags{
+			Plugin: &spec.PluginCommandLineFlags{DeviceIDStrategy: ptr(spec.DeviceIDStrategyUUID)},
+		}}},
+		cdiHandler: &cdi.InterfaceMock{
+			QualifiedNameFunc: func(c, s string) string { return "nvidia.com/" + c + "=" + s },
+		},
+		deviceListStrategies: spec.DeviceListStrategies{"envvar": true},
+		mpsv3:                allocator,
+	}
+
+	resp, err := plugin.Allocate(ctx, &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIds: []string{"test-gpu"}}},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.ContainerResponses, 1)
+	require.Len(t, resp.ContainerResponses[0].CdiDevices, 1)
 }
