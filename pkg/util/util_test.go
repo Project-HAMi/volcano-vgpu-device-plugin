@@ -391,6 +391,8 @@ func TestLoadNvidiaConfigGPUMemoryFactor(t *testing.T) {
 		objects []runtime.Object
 		args    []string
 		want    uint
+		// wantSplit is the flag default of 2 unless the ConfigMap sets it.
+		wantSplit uint
 	}{
 		{
 			name: "ConfigMap omits gpuMemoryFactor defaults to 1",
@@ -399,7 +401,8 @@ func TestLoadNvidiaConfigGPUMemoryFactor(t *testing.T) {
 					DeviceConfigurationConfigMapKey: "nvidia:\n  deviceSplitCount: 4\n",
 				}),
 			},
-			want: 1,
+			want:      1,
+			wantSplit: 4,
 		},
 		{
 			name: "ConfigMap sets gpuMemoryFactor to 0 defaults to 1",
@@ -465,6 +468,13 @@ func TestLoadNvidiaConfigGPUMemoryFactor(t *testing.T) {
 			}
 			if config.GPUMemoryFactor != tt.want {
 				t.Errorf("config.GPUMemoryFactor = %d, want %d", config.GPUMemoryFactor, tt.want)
+			}
+			wantSplit := max(tt.wantSplit, 2)
+			if got.DeviceSplitCount != wantSplit || config.DeviceSplitCount != wantSplit {
+				t.Errorf("DeviceSplitCount = %d, config.DeviceSplitCount = %d, want %d", got.DeviceSplitCount, config.DeviceSplitCount, wantSplit)
+			}
+			if got.DeviceCoreScaling != 1 || config.DeviceCoresScaling != 1 {
+				t.Errorf("DeviceCoreScaling = %v, config.DeviceCoresScaling = %v, want 1", got.DeviceCoreScaling, config.DeviceCoresScaling)
 			}
 			if config.SchedulerConfig.GPUMemoryFactor != tt.want {
 				t.Errorf("config.SchedulerConfig.GPUMemoryFactor = %d, want %d", config.SchedulerConfig.GPUMemoryFactor, tt.want)

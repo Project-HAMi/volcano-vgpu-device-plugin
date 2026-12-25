@@ -755,8 +755,18 @@ func LoadNvidiaConfig(c *cli.Context) *config.NvidiaConfig {
 	if err := readFromConfigFile(&nvidiaConfig); err != nil {
 		klog.InfoS("readFrom device cm error", err.Error())
 	}
+	// A field the ConfigMap leaves out is zero, and the flag still holds its default.
+	if nvidiaConfig.DeviceSplitCount == 0 {
+		nvidiaConfig.DeviceSplitCount = config.DeviceSplitCount
+	}
+	if nvidiaConfig.DeviceCoreScaling == 0 {
+		nvidiaConfig.DeviceCoreScaling = config.DeviceCoresScaling
+	}
 	if nvidiaConfig.GPUMemoryFactor == 0 {
-		klog.Warning("gpuMemoryFactor is unset or zero; defaulting to 1")
+		nvidiaConfig.GPUMemoryFactor = config.GPUMemoryFactor
+	}
+	if nvidiaConfig.GPUMemoryFactor == 0 {
+		klog.Warning("gpuMemoryFactor is zero; defaulting to 1")
 		nvidiaConfig.GPUMemoryFactor = 1
 	}
 	klog.Infoln("Loaded config=", nvidiaConfig)
