@@ -4,11 +4,11 @@ In `mps-v3` mode the plugin enforces a pod's memory and compute share through an
 
 ## Enable
 
-The plugin does not start the daemon. Start one on the node as root, with its pipe directory under the plugin's MPS root:
+The plugin does not start the daemon. Start one on the node as root in multiuser mode (`-m`), with its pipe directory under the plugin's MPS root. Without `-m` only containers running as root can connect:
 
 ```bash
 mkdir -p /var/run/hami/mps-v3/pipe
-CUDA_MPS_PIPE_DIRECTORY=/var/run/hami/mps-v3/pipe nvidia-cuda-mps-control -p 3 -d
+CUDA_MPS_PIPE_DIRECTORY=/var/run/hami/mps-v3/pipe nvidia-cuda-mps-control -p 3 -d -m
 ```
 
 Set `operatingmode: mps-v3` for the node in `volcano-vgpu-node-config` and install the chart with `mpsv3.enabled=true`. Each container reaches its MPS namespace through a CDI device, so CDI must be enabled in the container runtime.
