@@ -25,15 +25,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
-	nfdclientsetfake "sigs.k8s.io/node-feature-discovery/api/generated/clientset/versioned/fake"
 	nfdv1alpha1 "sigs.k8s.io/node-feature-discovery/api/nfd/v1alpha1"
 
 	spec "volcano.sh/k8s-device-plugin/api/config/v1"
@@ -213,7 +211,7 @@ func TestNewOutputer(t *testing.T) {
 
 		clientSets := flags.ClientSets{
 			Core: fake.NewClientset(),
-			NFD:  nfdclientsetfake.NewClientset(),
+			NFD:  newFakeNFDClient(),
 		}
 
 		out, err := NewOutputer(context.Background(), cfg, flags.NodeConfig{
@@ -225,30 +223,23 @@ func TestNewOutputer(t *testing.T) {
 	})
 }
 
+func newFakeNFDClient() *dynamicfake.FakeDynamicClient {
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{nodeFeatureResource: "NodeFeatureList"})
+}
+
+func getNodeFeature(t *testing.T, client *dynamicfake.FakeDynamicClient) *nfdv1alpha1.NodeFeature {
+	t.Helper()
+	u, err := client.Resource(nodeFeatureResource).Namespace("default").Get(context.Background(), "nvidia-features-for-test-node", metav1.GetOptions{})
+	require.NoError(t, err)
+	nfr := &nfdv1alpha1.NodeFeature{}
+	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, nfr))
+	return nfr
+}
+
 // TestNodeFeatureObject_Output verifies creating and updating NodeFeature CRs with context.
 func TestNodeFeatureObject_Output(t *testing.T) {
-	nfdClient := nfdclientsetfake.NewClientset()
-	nfrStore := make(map[string]*nfdv1alpha1.NodeFeature)
-	nfdClient.PrependReactor("get", "nodefeatures", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		getAction := action.(k8stesting.GetAction)
-		nfr, ok := nfrStore[getAction.GetName()]
-		if !ok {
-			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "nfd.k8s-sigs.io", Resource: "nodefeatures"}, getAction.GetName())
-		}
-		return true, nfr.DeepCopy(), nil
-	})
-	nfdClient.PrependReactor("create", "nodefeatures", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		createAction := action.(k8stesting.CreateAction)
-		nfr := createAction.GetObject().(*nfdv1alpha1.NodeFeature).DeepCopy()
-		nfrStore[nfr.Name] = nfr
-		return true, nfr, nil
-	})
-	nfdClient.PrependReactor("update", "nodefeatures", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		updateAction := action.(k8stesting.UpdateAction)
-		nfr := updateAction.GetObject().(*nfdv1alpha1.NodeFeature).DeepCopy()
-		nfrStore[nfr.Name] = nfr
-		return true, nfr, nil
-	})
+	nfdClient := newFakeNFDClient()
 
 	obj := &nodeFeatureObject{
 		nodeConfig: flags.NodeConfig{
@@ -267,8 +258,7 @@ func TestNodeFeatureObject_Output(t *testing.T) {
 	err := obj.Output(context.Background(), labels)
 	require.NoError(t, err)
 
-	nfr, err := nfdClient.NfdV1alpha1().NodeFeatures("default").Get(context.Background(), "nvidia-features-for-test-node", metav1.GetOptions{})
-	require.NoError(t, err)
+	nfr := getNodeFeature(t, nfdClient)
 	assert.Equal(t, labels, Labels(nfr.Spec.Labels))
 
 	// 2. Idempotent call with no changes
@@ -283,8 +273,7 @@ func TestNodeFeatureObject_Output(t *testing.T) {
 	err = obj.Output(context.Background(), updatedLabels)
 	require.NoError(t, err)
 
-	nfrUpdated, err := nfdClient.NfdV1alpha1().NodeFeatures("default").Get(context.Background(), "nvidia-features-for-test-node", metav1.GetOptions{})
-	require.NoError(t, err)
+	nfrUpdated := getNodeFeature(t, nfdClient)
 	assert.Equal(t, updatedLabels, Labels(nfrUpdated.Spec.Labels))
 
 	// 4. Cancelled context is respected

@@ -22,10 +22,10 @@ import (
 
 	"github.com/urfave/cli/v2"
 
+	"k8s.io/client-go/dynamic"
 	coreclientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
-	nfdclientset "sigs.k8s.io/node-feature-discovery/api/generated/clientset/versioned"
 )
 
 type KubeClientConfig struct {
@@ -36,7 +36,8 @@ type KubeClientConfig struct {
 
 type ClientSets struct {
 	Core coreclientset.Interface
-	NFD  nfdclientset.Interface
+	// NFD writes NodeFeature objects. The generated NFD clientset pins a Kubernetes minor, so it is not used.
+	NFD dynamic.Interface
 }
 
 func (k *KubeClientConfig) Flags() []cli.Flag {
@@ -102,7 +103,7 @@ func (k *KubeClientConfig) NewClientSets() (ClientSets, error) {
 		return ClientSets{}, fmt.Errorf("create core client: %w", err)
 	}
 
-	nfdclient, err := nfdclientset.NewForConfig(csconfig)
+	nfdclient, err := dynamic.NewForConfig(csconfig)
 	if err != nil {
 		return ClientSets{}, fmt.Errorf("create nfd client: %w", err)
 	}
