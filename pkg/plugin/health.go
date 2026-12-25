@@ -53,7 +53,11 @@ func (plugin *nvidiaDevicePlugin) deviceSnapshot() ([]*pluginapi.Device, <-chan 
 	defer plugin.healthMu.Unlock()
 	var devices []*pluginapi.Device
 	for _, d := range plugin.rm.Devices() {
-		devices = append(devices, proto.Clone(&d.Device).(*pluginapi.Device))
+		cloned := proto.Clone(&d.Device).(*pluginapi.Device)
+		if plugin.mpsv3 != nil && plugin.mpsv3.Manager() != nil && !plugin.mpsv3.Manager().GPUHealthy(cloned.ID) {
+			cloned.Health = pluginapi.Unhealthy
+		}
+		devices = append(devices, cloned)
 	}
 	return devices, plugin.healthChanged
 }

@@ -4,12 +4,13 @@
 
 A Kubernetes device plugin that lets pods share NVIDIA GPUs under the [Volcano](https://volcano.sh) scheduler. It is a subproject of [HAMi](https://github.com/Project-HAMi/HAMi), based on the NVIDIA device plugin, and uses [HAMi-core](https://github.com/Project-HAMi/HAMi-core) to enforce per-container memory and core limits.
 
-A GPU is split into several vGPUs. Each pod asks for a number of vGPUs and, optionally, device memory and a share of the cores. There are two sharing modes:
+A GPU is split into several vGPUs. Each pod asks for a number of vGPUs and, optionally, device memory and a share of the cores. There are three sharing modes:
 
 - `hami-core`: software isolation, works on any GPU.
 - `mig`: dynamic MIG, hardware isolation, needs a MIG-capable GPU such as A30, A100 or H100, see [NVIDIA's supported GPU list](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/).
+- `mps-v3`: NVIDIA MPS v3 limits, needs driver branch r620, see [doc/mps-v3.md](doc/mps-v3.md).
 
-A node uses one mode, and a cluster can mix both. Plugin settings are described in [doc/config.md](doc/config.md).
+A node uses one mode, and a cluster can mix them. Plugin settings are described in [doc/config.md](doc/config.md).
 
 ## Compatibility
 

@@ -32,6 +32,7 @@ import (
 
 	v1 "volcano.sh/k8s-device-plugin/api/config/v1"
 	"volcano.sh/k8s-device-plugin/pkg/config"
+	"volcano.sh/k8s-device-plugin/pkg/mpsv3"
 	"volcano.sh/k8s-device-plugin/pkg/rm"
 )
 
@@ -395,4 +396,41 @@ func TestHealthStreamReconnect(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 	_, err = second.Recv()
 	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestDeviceSnapshotReflectsMPSV3Health(t *testing.T) {
+	devices := []*rm.Device{
+		{Device: pluginapi.Device{ID: "gpu0", Health: pluginapi.Healthy}},
+		{Device: pluginapi.Device{ID: "gpu1", Health: pluginapi.Healthy}},
+	}
+	manager := &rm.ResourceManagerMock{
+		DevicesFunc: func() rm.Devices {
+			return rm.Devices{devices[0].ID: devices[0], devices[1].ID: devices[1]}
+		},
+	}
+
+	root := filepath.Join(t.TempDir(), "mps-v3")
+	cdiRoot := filepath.Join(t.TempDir(), "cdi")
+	mgr := mpsv3.NewManager(
+		mpsv3.WithRoot(root),
+		mpsv3.WithCDIRoot(cdiRoot),
+		mpsv3.WithCommandRunner(func(ctx context.Context, args ...string) (string, error) {
+			return "", nil
+		}),
+	)
+	require.NoError(t, mgr.Start(context.Background(), map[string]bool{}))
+	t.Cleanup(mgr.Close)
+	// Simulate an incompatible/unhealthy GPU detected by MPS v3 recovery
+	mgr.SetGPUUnhealthyForTest("gpu0")
+
+	plugin := &nvidiaDevicePlugin{
+		rm:            manager,
+		mpsv3:         mpsv3.NewAllocator(mgr),
+		healthChanged: make(chan struct{}),
+	}
+
+	snap, _ := plugin.deviceSnapshot()
+	healthByID := deviceHealthMap(snap)
+	require.Equal(t, pluginapi.Unhealthy, healthByID["gpu0"])
+	require.Equal(t, pluginapi.Healthy, healthByID["gpu1"])
 }

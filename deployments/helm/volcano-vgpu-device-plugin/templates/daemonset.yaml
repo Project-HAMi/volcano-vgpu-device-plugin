@@ -5,8 +5,11 @@ dropping one of them. */}}
 {{- if and .Values.nvmlMock.enabled .Values.cdi.enabled }}
 {{- fail "nvmlMock.enabled and cdi.enabled are mutually exclusive; the nvml-mock driver root would override the CDI driver root. Disable one of them." }}
 {{- end }}
-{{/* Older releases may not have kubeAPI when upgraded with --reuse-values. */}}
+{{/* Older releases may not have kubeAPI or mpsv3 when upgraded with --reuse-values. */}}
 {{- $kubeAPI := .Values.kubeAPI | default dict }}
+{{- $mpsv3 := .Values.mpsv3 | default dict }}
+{{- $mpsv3Enabled := $mpsv3.enabled | default false }}
+{{- $mpsv3Root := $mpsv3.root | default "/var/run/hami/mps-v3" }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -73,7 +76,7 @@ spec:
         - name: NVIDIA_MIG_MONITOR_DEVICES
           value: "all"
         - name: NVIDIA_DRIVER_CAPABILITIES
-          value: "utility"
+          value: {{ ternary "compute,utility" "utility" $mpsv3Enabled | quote }}
         - name: DEVICE_CONFIG_NAMESPACE
           value: {{ .Values.namespace | quote }}
         - name: KLOG_LEVEL
@@ -108,6 +111,25 @@ spec:
         - name: MOFED_ENABLED
           value: "false"
         {{- end }}
+        {{- if $mpsv3Enabled }}
+        - name: HAMI_MPS_V3_ROOT
+          value: {{ $mpsv3Root | quote }}
+        {{- if $mpsv3.computeMode }}
+        - name: HAMI_MPS_V3_COMPUTE_MODE
+          value: {{ $mpsv3.computeMode | quote }}
+        {{- end }}
+        {{- if $mpsv3.timeslice }}
+        - name: HAMI_MPS_V3_TIMESLICE
+          value: {{ $mpsv3.timeslice | quote }}
+        {{- end }}
+        {{- if hasKey $mpsv3 "timesliceYieldLevel" }}
+        {{- $yield := index $mpsv3 "timesliceYieldLevel" }}
+        {{- if and (ne $yield nil) (ne (toString $yield) "") }}
+        - name: HAMI_MPS_V3_TIMESLICE_YIELD_LEVEL
+          value: {{ $yield | toString | quote }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
         securityContext:
           allowPrivilegeEscalation: true
           privileged: true
@@ -131,14 +153,20 @@ spec:
           mountPath: {{ .Values.nvmlMock.driverRoot }}
           readOnly: true
         {{- else if .Values.cdi.enabled }}
-        - name: cdi-root
-          mountPath: /var/run/cdi
         - name: driver-root
           mountPath: /driver-root
           readOnly: true
         - name: usrbin
           mountPath: /usrbin
           readOnly: true
+        {{- end }}
+        {{- if and (not .Values.nvmlMock.enabled) (or .Values.cdi.enabled $mpsv3Enabled) }}
+        - name: cdi-root
+          mountPath: /var/run/cdi
+        {{- end }}
+        {{- if $mpsv3Enabled }}
+        - name: mpsv3-root
+          mountPath: {{ $mpsv3Root | quote }}
         {{- end }}
       {{- if and .Values.monitor.enabled (not .Values.nvmlMock.enabled) }}
       - name: monitor
@@ -235,12 +263,20 @@ spec:
         hostPath:
           path: /
           type: Directory
-      - name: cdi-root
-        hostPath:
-          path: /var/run/cdi
-          type: DirectoryOrCreate
       - name: usrbin
         hostPath:
           path: /usr/bin
           type: Directory
+      {{- end }}
+      {{- if and (not .Values.nvmlMock.enabled) (or .Values.cdi.enabled $mpsv3Enabled) }}
+      - name: cdi-root
+        hostPath:
+          path: /var/run/cdi
+          type: DirectoryOrCreate
+      {{- end }}
+      {{- if $mpsv3Enabled }}
+      - name: mpsv3-root
+        hostPath:
+          path: {{ $mpsv3Root | quote }}
+          type: DirectoryOrCreate
       {{- end }}
