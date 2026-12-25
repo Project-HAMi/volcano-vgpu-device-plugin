@@ -757,17 +757,17 @@ func LoadNvidiaConfig(c *cli.Context) *config.NvidiaConfig {
 	}
 	// A field the ConfigMap leaves out is zero, and the flag still holds its default.
 	if nvidiaConfig.DeviceSplitCount == 0 {
+		klog.Warningf("deviceSplitCount is unset or zero; defaulting to %d", config.DeviceSplitCount)
 		nvidiaConfig.DeviceSplitCount = config.DeviceSplitCount
 	}
 	if nvidiaConfig.DeviceCoreScaling == 0 {
+		klog.Warningf("deviceCoreScaling is unset or zero; defaulting to %v", config.DeviceCoresScaling)
 		nvidiaConfig.DeviceCoreScaling = config.DeviceCoresScaling
 	}
 	if nvidiaConfig.GPUMemoryFactor == 0 {
-		nvidiaConfig.GPUMemoryFactor = config.GPUMemoryFactor
-	}
-	if nvidiaConfig.GPUMemoryFactor == 0 {
-		klog.Warning("gpuMemoryFactor is zero; defaulting to 1")
-		nvidiaConfig.GPUMemoryFactor = 1
+		// The factor is a divisor, so an explicit zero flag is not usable either.
+		nvidiaConfig.GPUMemoryFactor = max(config.GPUMemoryFactor, 1)
+		klog.Warningf("gpuMemoryFactor is unset or zero; defaulting to %d", nvidiaConfig.GPUMemoryFactor)
 	}
 	klog.Infoln("Loaded config=", nvidiaConfig)
 	// Sync the loaded config back to global variables so that
