@@ -27,9 +27,11 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
-	nfdclientset "sigs.k8s.io/node-feature-discovery/api/generated/clientset/versioned"
 	nfdv1alpha1 "sigs.k8s.io/node-feature-discovery/api/nfd/v1alpha1"
 
 	"github.com/google/renameio"
@@ -132,9 +134,21 @@ func (output *toWriter) Output(ctx context.Context, labels Labels) error {
 
 const nodeFeatureVendorPrefix = "nvidia-features-for"
 
+var nodeFeatureResource = nfdv1alpha1.SchemeGroupVersion.WithResource("nodefeatures")
+
+func toUnstructured(nfr *nfdv1alpha1.NodeFeature) (*unstructured.Unstructured, error) {
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(nfr)
+	if err != nil {
+		return nil, err
+	}
+	u := &unstructured.Unstructured{Object: obj}
+	u.SetGroupVersionKind(nfdv1alpha1.SchemeGroupVersion.WithKind("NodeFeature"))
+	return u, nil
+}
+
 type nodeFeatureObject struct {
 	nodeConfig   flags.NodeConfig
-	nfdClientset nfdclientset.Interface
+	nfdClientset dynamic.Interface
 	ownerRefs    []metav1.OwnerReference
 }
 
@@ -153,14 +167,15 @@ func (n *nodeFeatureObject) Output(ctx context.Context, labels Labels) error {
 	namespace := n.nodeConfig.Namespace
 	nodeFeatureName := strings.Join([]string{nodeFeatureVendorPrefix, nodename}, "-")
 
-	nfr, err := n.nfdClientset.NfdV1alpha1().NodeFeatures(namespace).Get(ctx, nodeFeatureName, metav1.GetOptions{})
+	nodeFeatures := n.nfdClientset.Resource(nodeFeatureResource).Namespace(namespace)
+	current, err := nodeFeatures.Get(ctx, nodeFeatureName, metav1.GetOptions{})
 	if err != nil && !errors.IsNotFound(err) {
 		return fmt.Errorf("failed to get NodeFeature object: %w", err)
 	}
 
 	if errors.IsNotFound(err) {
 		klog.Infof("creating NodeFeature object %s", nodeFeatureName)
-		nfr = &nfdv1alpha1.NodeFeature{
+		nfr := &nfdv1alpha1.NodeFeature{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:            nodeFeatureName,
 				Labels:          map[string]string{nfdv1alpha1.NodeFeatureObjNodeNameLabel: nodename},
@@ -168,7 +183,11 @@ func (n *nodeFeatureObject) Output(ctx context.Context, labels Labels) error {
 			},
 			Spec: nfdv1alpha1.NodeFeatureSpec{Features: *nfdv1alpha1.NewFeatures(), Labels: labels},
 		}
-		nfrCreated, err := n.nfdClientset.NfdV1alpha1().NodeFeatures(namespace).Create(ctx, nfr, metav1.CreateOptions{})
+		obj, err := toUnstructured(nfr)
+		if err != nil {
+			return fmt.Errorf("failed to encode NodeFeature object %q: %w", nfr.Name, err)
+		}
+		nfrCreated, err := nodeFeatures.Create(ctx, obj, metav1.CreateOptions{})
 		if err != nil {
 			return fmt.Errorf("failed to create NodeFeature object %q: %w", nfr.Name, err)
 		}
@@ -176,6 +195,10 @@ func (n *nodeFeatureObject) Output(ctx context.Context, labels Labels) error {
 		return nil
 	}
 
+	nfr := &nfdv1alpha1.NodeFeature{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(current.Object, nfr); err != nil {
+		return fmt.Errorf("failed to decode NodeFeature object %q: %w", nodeFeatureName, err)
+	}
 	nfrUpdated := nfr.DeepCopy()
 	nfrUpdated.Labels = map[string]string{nfdv1alpha1.NodeFeatureObjNodeNameLabel: nodename}
 	nfrUpdated.Spec = nfdv1alpha1.NodeFeatureSpec{Features: *nfdv1alpha1.NewFeatures(), Labels: labels}
@@ -187,11 +210,15 @@ func (n *nodeFeatureObject) Output(ctx context.Context, labels Labels) error {
 	}
 
 	klog.Infof("Updating NodeFeature object %s", nodeFeatureName)
-	nfrUpdated, err = n.nfdClientset.NfdV1alpha1().NodeFeatures(namespace).Update(ctx, nfrUpdated, metav1.UpdateOptions{})
+	obj, err := toUnstructured(nfrUpdated)
+	if err != nil {
+		return fmt.Errorf("failed to encode NodeFeature object %q: %w", nfr.Name, err)
+	}
+	updated, err := nodeFeatures.Update(ctx, obj, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to update NodeFeature object %q: %w", nfr.Name, err)
 	}
-	klog.Infof("NodeFeature object updated: %v", nfrUpdated)
+	klog.Infof("NodeFeature object updated: %v", updated)
 	return nil
 }
 
