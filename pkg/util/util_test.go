@@ -19,10 +19,12 @@ package util
 import (
 	"context"
 	"errors"
+	"flag"
 	"math"
 	"reflect"
 	"testing"
 
+	"github.com/urfave/cli/v2"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -31,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"volcano.sh/k8s-device-plugin/pkg/config"
 	"volcano.sh/k8s-device-plugin/pkg/util/client"
 )
 
@@ -355,5 +358,127 @@ func TestGetNextDeviceRequestSkipsNonVGPUContainers(t *testing.T) {
 		if ctr.Name != tt.want || len(devs) != 1 || devs[0].UUID != tt.wantUUID {
 			t.Errorf("%q: got container %q devices %v, want %q with %s", tt.annotation, ctr.Name, devs, tt.want, tt.wantUUID)
 		}
+	}
+}
+
+func TestLoadNvidiaConfigGPUMemoryFactor(t *testing.T) {
+	origPass := config.PassDeviceSpecs
+	origSplit := config.DeviceSplitCount
+	origFactor := config.GPUMemoryFactor
+	origCores := config.DeviceCoresScaling
+	origSched := config.SchedulerConfig
+	origMode := config.Mode
+	origResName := ResourceName
+	origResMem := ResourceMem
+	origResCores := ResourceCores
+	origResMemPct := ResourceMemPercentage
+	t.Cleanup(func() {
+		client.ResetClient()
+		config.PassDeviceSpecs = origPass
+		config.DeviceSplitCount = origSplit
+		config.GPUMemoryFactor = origFactor
+		config.DeviceCoresScaling = origCores
+		config.SchedulerConfig = origSched
+		config.Mode = origMode
+		ResourceName = origResName
+		ResourceMem = origResMem
+		ResourceCores = origResCores
+		ResourceMemPercentage = origResMemPct
+	})
+
+	tests := []struct {
+		name    string
+		objects []runtime.Object
+		args    []string
+		want    uint
+		// wantSplit is the flag default of 2 unless the ConfigMap sets it.
+		wantSplit uint
+	}{
+		{
+			name: "ConfigMap omits gpuMemoryFactor defaults to 1",
+			objects: []runtime.Object{
+				deviceConfigCM("kube-system", map[string]string{
+					DeviceConfigurationConfigMapKey: "nvidia:\n  deviceSplitCount: 4\n",
+				}),
+			},
+			want:      1,
+			wantSplit: 4,
+		},
+		{
+			name: "ConfigMap sets gpuMemoryFactor to 0 defaults to 1",
+			objects: []runtime.Object{
+				deviceConfigCM("kube-system", map[string]string{
+					DeviceConfigurationConfigMapKey: "nvidia:\n  gpuMemoryFactor: 0\n",
+				}),
+			},
+			want: 1,
+		},
+		{
+			name: "missing ConfigMap defaults to 1",
+			want: 1,
+		},
+		{
+			name: "ConfigMap value wins when flag is unset",
+			objects: []runtime.Object{
+				deviceConfigCM("kube-system", map[string]string{
+					DeviceConfigurationConfigMapKey: "nvidia:\n  gpuMemoryFactor: 4\n",
+				}),
+			},
+			want: 4,
+		},
+		{
+			name: "explicit CLI flag overrides ConfigMap",
+			objects: []runtime.Object{
+				deviceConfigCM("kube-system", map[string]string{
+					DeviceConfigurationConfigMapKey: "nvidia:\n  gpuMemoryFactor: 4\n",
+				}),
+			},
+			args: []string{"--gpu-memory-factor=8"},
+			want: 8,
+		},
+		{
+			name: "explicit zero flag falls back to 1",
+			objects: []runtime.Object{
+				deviceConfigCM("kube-system", map[string]string{
+					DeviceConfigurationConfigMapKey: "nvidia:\n  gpuMemoryFactor: 4\n",
+				}),
+			},
+			args: []string{"--gpu-memory-factor=0"},
+			want: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client.SetClient(fake.NewClientset(tt.objects...))
+
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fs.Bool("pass-device-specs", false, "")
+			fs.Uint("device-split-count", 2, "")
+			fs.Uint("gpu-memory-factor", 1, "")
+			fs.Float64("device-cores-scaling", 1.0, "")
+			fs.String("device-config-namespace", "", "")
+			if err := fs.Parse(tt.args); err != nil {
+				t.Fatalf("parse flags: %v", err)
+			}
+
+			got := LoadNvidiaConfig(cli.NewContext(cli.NewApp(), fs, nil))
+			if got.GPUMemoryFactor != tt.want {
+				t.Errorf("returned GPUMemoryFactor = %d, want %d", got.GPUMemoryFactor, tt.want)
+			}
+			if config.GPUMemoryFactor != tt.want {
+				t.Errorf("config.GPUMemoryFactor = %d, want %d", config.GPUMemoryFactor, tt.want)
+			}
+			wantSplit := max(tt.wantSplit, 2)
+			if got.DeviceSplitCount != wantSplit || config.DeviceSplitCount != wantSplit {
+				t.Errorf("DeviceSplitCount = %d, config.DeviceSplitCount = %d, want %d", got.DeviceSplitCount, config.DeviceSplitCount, wantSplit)
+			}
+			if got.DeviceCoreScaling != 1 || config.DeviceCoresScaling != 1 {
+				t.Errorf("DeviceCoreScaling = %v, config.DeviceCoresScaling = %v, want 1", got.DeviceCoreScaling, config.DeviceCoresScaling)
+			}
+			if config.SchedulerConfig.GPUMemoryFactor != tt.want {
+				t.Errorf("config.SchedulerConfig.GPUMemoryFactor = %d, want %d", config.SchedulerConfig.GPUMemoryFactor, tt.want)
+			}
+		})
 	}
 }
