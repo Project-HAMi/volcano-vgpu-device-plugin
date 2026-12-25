@@ -755,6 +755,10 @@ func LoadNvidiaConfig(c *cli.Context) *config.NvidiaConfig {
 	if err := readFromConfigFile(&nvidiaConfig); err != nil {
 		klog.InfoS("readFrom device cm error", err.Error())
 	}
+	if nvidiaConfig.GPUMemoryFactor == 0 {
+		klog.Warning("gpuMemoryFactor is unset or zero; defaulting to 1")
+		nvidiaConfig.GPUMemoryFactor = 1
+	}
 	klog.Infoln("Loaded config=", nvidiaConfig)
 	// Sync the loaded config back to global variables so that
 	// register.go and plugin.go can use the correct values
