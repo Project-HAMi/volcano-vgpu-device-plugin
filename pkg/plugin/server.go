@@ -35,6 +35,7 @@ import (
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 
 	spec "volcano.sh/k8s-device-plugin/api/config/v1"
+	"volcano.sh/k8s-device-plugin/pkg/allocation"
 	"volcano.sh/k8s-device-plugin/pkg/cdi"
 	"volcano.sh/k8s-device-plugin/pkg/config"
 	"volcano.sh/k8s-device-plugin/pkg/imex"
@@ -635,9 +636,17 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 				}
 
 				hostHookPath := os.Getenv("HOOK_PATH")
-				cacheFileHostDirectory := fmt.Sprintf("%s/vgpu/containers/%s_%s", hostHookPath, current.UID, currentCtr.Name)
-				if err := os.RemoveAll(cacheFileHostDirectory); err != nil {
-					klog.Errorf("remove %s failed: %v", cacheFileHostDirectory, err)
+				// current is a guess when several pods are pending, so do not reuse a
+				// directory by name, and record the devices the kubelet asked for.
+				containersDir := filepath.Join(hostHookPath, "vgpu", "containers")
+				cacheDirName := allocation.NewDirName(string(current.UID), currentCtr.Name)
+				cacheFileHostDirectory := filepath.Join(containersDir, cacheDirName)
+				if err := allocation.Write(containersDir, cacheDirName, allocation.Record{
+					ResourceName: string(plugin.rm.Resource()),
+					DeviceIDs:    req.DevicesIds,
+					CreatedAt:    time.Now(),
+				}); err != nil {
+					klog.Errorf("record allocation of %s failed: %v", cacheFileHostDirectory, err)
 				}
 
 				for _, dir := range []string{cacheFileHostDirectory, "/tmp/vgpulock"} {

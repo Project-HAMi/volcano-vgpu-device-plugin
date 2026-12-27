@@ -36,6 +36,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
+
+	"volcano.sh/k8s-device-plugin/pkg/allocation"
 )
 
 const SharedRegionMagicFlag = 19920718
@@ -68,6 +70,7 @@ type UsageInfo interface {
 }
 
 type ContainerUsage struct {
+	// PodUID is empty while the container using the cache is unknown.
 	PodUID        string
 	ContainerName string
 	data          []byte
@@ -83,6 +86,10 @@ type ContainerLister struct {
 	// metrics. Production wires a node-scoped informer so the 5s feedback loop
 	// does not List Pods from the API server on every tick.
 	listNodePods func() ([]*corev1.Pod, error)
+	// listDevices returns the container the kubelet assigned each device to.
+	listDevices func() (map[deviceKey]containerRef, error)
+	now         func() time.Time
+	cacheDirs   map[string]*cacheDir
 }
 
 func NewContainerLister() (*ContainerLister, error) {
@@ -104,6 +111,12 @@ func NewContainerLister() (*ContainerLister, error) {
 		containerPath: filepath.Join(hookPath, "/vgpu/containers"),
 		containers:    make(map[string]*ContainerUsage),
 		clientset:     clientset,
+		listDevices: func() (map[deviceKey]containerRef, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			return listAssignedDevices(ctx, podResourcesSocket)
+		},
+		now: time.Now,
 	}, nil
 }
 
@@ -162,48 +175,63 @@ func (l *ContainerLister) Update() error {
 		return err
 	}
 
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
+	livePods := make(map[string]bool, len(pods))
+	for _, pod := range pods {
+		if pod != nil {
+			livePods[string(pod.UID)] = true
+		}
+	}
 	entries, err := os.ReadDir(l.containerPath)
 	if err != nil {
 		return err
 	}
+	var names []string
 	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
+		if entry.IsDir() {
+			names = append(names, entry.Name())
 		}
-		dirName := filepath.Join(l.containerPath, entry.Name())
-		if !isValidPod(entry.Name(), pods) {
-			dirInfo, err := os.Stat(dirName)
-			if err == nil && dirInfo.ModTime().Add(time.Second*300).After(time.Now()) {
-				continue
-			}
+	}
+	l.refreshCacheDirs(names, pods, livePods)
+
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	for _, name := range names {
+		dirName := filepath.Join(l.containerPath, name)
+		d := l.cacheDirs[name]
+		if d.removable(l.now(), livePods) {
 			klog.Infof("Removing dirname %s in monitorpath", dirName)
-			if c, ok := l.containers[entry.Name()]; ok {
+			if c, ok := l.containers[name]; ok {
 				if err := syscall.Munmap(c.data); err != nil {
-					klog.Errorf("munmap %s failed: %v", entry.Name(), err)
+					klog.Errorf("munmap %s failed: %v", name, err)
 				}
-				delete(l.containers, entry.Name())
+				delete(l.containers, name)
 			}
 			_ = os.RemoveAll(dirName)
+			if err := allocation.Remove(l.containerPath, name); err != nil {
+				klog.Errorf("Failed to remove allocation record of %s: %v", name, err)
+			}
 			continue
 		}
-		if _, ok := l.containers[entry.Name()]; ok {
+		usage, ok := l.containers[name]
+		if !ok {
+			usage, err = loadCache(dirName)
+			if err != nil {
+				klog.Errorf("Failed to load cache: %s, error: %v", dirName, err)
+				continue
+			}
+			if usage == nil {
+				// no cuInit in container
+				continue
+			}
+			klog.Infof("Adding ctr dirname %s in monitorpath", dirName)
+		}
+		if ok && usage.PodUID == d.owner.podUID && usage.ContainerName == d.owner.container {
 			continue
 		}
-		usage, err := loadCache(dirName)
-		if err != nil {
-			klog.Errorf("Failed to load cache: %s, error: %v", dirName, err)
-			continue
-		}
-		if usage == nil {
-			// no cuInit in container
-			continue
-		}
-		usage.PodUID = strings.Split(entry.Name(), "_")[0]
-		usage.ContainerName = strings.Split(entry.Name(), "_")[1]
-		l.containers[entry.Name()] = usage
-		klog.Infof("Adding ctr dirname %s in monitorpath", dirName)
+		// Replace the entry: ListContainers callers may still read the old one.
+		updated := *usage
+		updated.PodUID, updated.ContainerName = d.owner.podUID, d.owner.container
+		l.containers[name] = &updated
 	}
 	return nil
 }
@@ -271,13 +299,4 @@ func loadCache(fpath string) (*ContainerUsage, error) {
 		return nil, fmt.Errorf("unknown cache file size %d version %d.%d", info.Size(), head.majorVersion, head.minorVersion)
 	}
 	return usage, nil
-}
-
-func isValidPod(name string, pods []*corev1.Pod) bool {
-	for _, val := range pods {
-		if val != nil && strings.Contains(name, string(val.UID)) {
-			return true
-		}
-	}
-	return false
 }
