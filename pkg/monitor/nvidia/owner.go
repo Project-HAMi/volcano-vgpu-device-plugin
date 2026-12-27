@@ -191,7 +191,8 @@ func resolveOwner(record *allocation.Record, assigned map[deviceKey]containerRef
 }
 
 // dropOlderDuplicates leaves each container only its newest directory. The
-// kubelet reuses device IDs, so an old directory can match a new container.
+// kubelet reuses device IDs, so an old directory can match a new container. An
+// owner reported by the kubelet always wins over a guessed one.
 func dropOlderDuplicates(dirs map[string]*cacheDir) {
 	newest := map[containerOwner]*cacheDir{}
 	for _, d := range dirs {
@@ -203,7 +204,11 @@ func dropOlderDuplicates(dirs map[string]*cacheDir) {
 			newest[d.owner] = d
 			continue
 		}
-		if d.created.After(other.created) {
+		better := d.created.After(other.created)
+		if d.confirmed != other.confirmed {
+			better = d.confirmed
+		}
+		if better {
 			newest[d.owner] = d
 			d = other
 		}

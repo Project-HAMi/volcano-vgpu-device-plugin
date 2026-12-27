@@ -376,3 +376,22 @@ func TestUpdateKeepsRecordWhenDirectoryCannotBeRemoved(t *testing.T) {
 	f.update()
 	require.NoDirExists(t, filepath.Join(f.l.containerPath, dir))
 }
+
+// Both directories claim pod a: one confirmed by the kubelet, a newer one by name.
+func TestUpdatePrefersConfirmedOwnerOverNewerGuess(t *testing.T) {
+	f := newOwnerFixture(t)
+	f.addPod("a")
+	f.addPod("b")
+	usedByA := f.recordedDir("b", "GPU-1-0")
+	f.assign("GPU-1-0", "a")
+	f.update()
+	f.requireOwner(usedByA, "uid-a")
+
+	f.clock = f.clock.Add(time.Second)
+	guessed := f.recordedDir("a", "GPU-1-1")
+	f.err = errPodResourcesUnavailable
+	f.deletePod("b")
+	f.advance(20 * time.Minute)
+	f.requireOwner(usedByA, "uid-a")
+	f.requireOwner(guessed, "")
+}
