@@ -112,7 +112,7 @@ func NewContainerLister() (*ContainerLister, error) {
 		containers:    make(map[string]*ContainerUsage),
 		clientset:     clientset,
 		listDevices: func() (map[deviceKey]containerRef, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), podResourcesTimeout)
 			defer cancel()
 			return listAssignedDevices(ctx, podResourcesSocket)
 		},
@@ -181,23 +181,14 @@ func (l *ContainerLister) Update() error {
 			livePods[string(pod.UID)] = true
 		}
 	}
-	entries, err := os.ReadDir(l.containerPath)
-	if err != nil {
+	if err := l.refreshCacheDirs(pods, livePods); err != nil {
 		return err
 	}
-	var names []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			names = append(names, entry.Name())
-		}
-	}
-	l.refreshCacheDirs(names, pods, livePods)
 
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	for _, name := range names {
+	for name, d := range l.cacheDirs {
 		dirName := filepath.Join(l.containerPath, name)
-		d := l.cacheDirs[name]
 		if d.removable(l.now(), livePods) {
 			klog.Infof("Removing dirname %s in monitorpath", dirName)
 			if c, ok := l.containers[name]; ok {
@@ -206,7 +197,11 @@ func (l *ContainerLister) Update() error {
 				}
 				delete(l.containers, name)
 			}
-			_ = os.RemoveAll(dirName)
+			// Without its record the directory could never be resolved again.
+			if err := os.RemoveAll(dirName); err != nil {
+				klog.Errorf("Failed to remove %s: %v", dirName, err)
+				continue
+			}
 			if err := allocation.Remove(l.containerPath, name); err != nil {
 				klog.Errorf("Failed to remove allocation record of %s: %v", name, err)
 			}

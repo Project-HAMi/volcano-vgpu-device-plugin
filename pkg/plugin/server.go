@@ -646,6 +646,8 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 					DeviceIDs:    req.DevicesIds,
 					CreatedAt:    time.Now(),
 				}); err != nil {
+					// The workload can run. The monitor keeps the directory and
+					// reports no metrics for it.
 					klog.Errorf("record allocation of %s failed: %v", cacheFileHostDirectory, err)
 				}
 

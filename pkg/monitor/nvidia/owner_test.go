@@ -40,6 +40,7 @@ type ownerFixture struct {
 	pods    []*corev1.Pod
 	devices map[deviceKey]containerRef
 	err     error
+	onList  func()
 	clock   time.Time
 }
 
@@ -60,8 +61,13 @@ func (f *ownerFixture) restartMonitor() {
 		containerPath: dir,
 		containers:    map[string]*ContainerUsage{},
 		listNodePods:  func() ([]*corev1.Pod, error) { return f.pods, nil },
-		listDevices:   func() (map[deviceKey]containerRef, error) { return f.devices, f.err },
-		now:           func() time.Time { return f.clock },
+		listDevices: func() (map[deviceKey]containerRef, error) {
+			if f.onList != nil {
+				f.onList()
+			}
+			return f.devices, f.err
+		},
+		now: func() time.Time { return f.clock },
 	}
 }
 
@@ -296,4 +302,77 @@ func TestUpdateRequiresOneHolderForAllDevices(t *testing.T) {
 	f.assign("GPU-1-0", "b")
 	f.update()
 	f.requireOwner(dir, "uid-b")
+}
+
+// The new directory appears after Update started, before the kubelet answers.
+func TestUpdateSeesDirectoryCreatedBeforeKubeletResponse(t *testing.T) {
+	f := newOwnerFixture(t)
+	f.addPod("b")
+	old := f.recordedDir("a", "GPU-1-0")
+	f.clock = f.clock.Add(time.Second)
+	var recent string
+	f.onList = func() {
+		f.onList = nil
+		recent = f.recordedDir("b", "GPU-1-0")
+		f.assign("GPU-1-0", "b")
+	}
+	f.update()
+	f.requireOwner(old, "")
+	f.requireOwner(recent, "uid-b")
+}
+
+func TestUpdateReplacesGuessedOwnerOnceKubeletAnswers(t *testing.T) {
+	f, usedByB, usedByA := swapped(t)
+	f.err = errPodResourcesUnavailable
+	f.update()
+	f.requireOwner(usedByB, "uid-a")
+	f.err = nil
+	f.update()
+	f.requireOwner(usedByB, "uid-b")
+	f.requireOwner(usedByA, "uid-a")
+}
+
+func TestUpdateRetriesUnreadableRecord(t *testing.T) {
+	f, usedByB, _ := swapped(t)
+	path := filepath.Join(filepath.Dir(f.l.containerPath), "allocations", usedByB+".json")
+	valid, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte("{"), 0o600))
+	f.update()
+	f.requireOwner(usedByB, "")
+	require.NoError(t, os.WriteFile(path, valid, 0o600))
+	f.update()
+	f.requireOwner(usedByB, "uid-b")
+}
+
+// The plugin could not write the record, so nothing tells who uses the directory.
+func TestUpdateKeepsNewDirectoryWithoutRecord(t *testing.T) {
+	f := newOwnerFixture(t)
+	f.addPod("a")
+	dir := f.legacyDir(allocation.NewDirName("uid-a", "main"))
+	f.update()
+	f.requireOwner(dir, "")
+	f.deletePod("a")
+	f.advance(20 * time.Minute)
+	require.DirExists(t, filepath.Join(f.l.containerPath, dir))
+}
+
+func TestUpdateKeepsRecordWhenDirectoryCannotBeRemoved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	f := newOwnerFixture(t)
+	dir := f.recordedDir("a", "GPU-1-0")
+	f.update()
+	require.NoError(t, os.Chmod(f.l.containerPath, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(f.l.containerPath, 0o755) })
+	f.advance(7 * time.Minute)
+	require.DirExists(t, filepath.Join(f.l.containerPath, dir))
+	rec, err := allocation.Read(f.l.containerPath, dir)
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+
+	require.NoError(t, os.Chmod(f.l.containerPath, 0o755))
+	f.update()
+	require.NoDirExists(t, filepath.Join(f.l.containerPath, dir))
 }

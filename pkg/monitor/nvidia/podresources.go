@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -32,6 +33,8 @@ const (
 	podResourcesSocket = "/hostvar/lib/kubelet/pod-resources/kubelet.sock"
 	// Same limit as the kubelet's own pod-resources client.
 	podResourcesMaxMsgSize = 16 * 1024 * 1024
+	// The feedback loop waits for the answer, and the next pass retries.
+	podResourcesTimeout = 2 * time.Second
 )
 
 // errPodResourcesUnavailable means the kubelet socket is not mounted here.

@@ -42,10 +42,12 @@ type containerOwner struct {
 // device IDs in the record are exact, and the kubelet knows who holds them.
 type cacheDir struct {
 	name    string
-	record  *allocation.Record // nil for directories without a readable record
+	record  *allocation.Record // nil if there is no readable record
 	created time.Time
 	// owner is empty while the container using the directory is unknown.
 	owner containerOwner
+	// confirmed is set when the kubelet reported the owner.
+	confirmed bool
 	// unownedSince is when the kubelet was first seen reporting no owner.
 	unownedSince time.Time
 }
@@ -57,6 +59,12 @@ func (d *cacheDir) namedOwner() containerOwner {
 	return containerOwner{uid, container}
 }
 
+// legacy reports whether a plugin that does not write records made the
+// directory. Its name has no allocation suffix.
+func (d *cacheDir) legacy() bool {
+	return strings.Count(d.name, "_") < 2
+}
+
 // removable reports whether no container can be using the directory anymore.
 func (d *cacheDir) removable(now time.Time, livePods map[string]bool) bool {
 	// Regular init containers are missing from the kubelet's list, so a live
@@ -64,7 +72,7 @@ func (d *cacheDir) removable(now time.Time, livePods map[string]bool) bool {
 	if livePods[d.namedOwner().podUID] {
 		return false
 	}
-	if d.record == nil {
+	if d.legacy() {
 		return now.Sub(d.created) >= unusedDirGracePeriod
 	}
 	return d.owner == containerOwner{} && !d.unownedSince.IsZero() && now.Sub(d.unownedSince) >= unusedDirGracePeriod
@@ -72,16 +80,77 @@ func (d *cacheDir) removable(now time.Time, livePods map[string]bool) bool {
 
 // refreshCacheDirs updates l.cacheDirs to match the directories on disk and
 // resolves their owners. Only Update calls it, from a single goroutine.
-func (l *ContainerLister) refreshCacheDirs(names []string, pods []*corev1.Pod, livePods map[string]bool) {
-	dirs := make(map[string]*cacheDir, len(names))
+func (l *ContainerLister) refreshCacheDirs(pods []*corev1.Pod, livePods map[string]bool) error {
+	if err := l.scanCacheDirs(); err != nil {
+		return err
+	}
 	unresolved := false
-	for _, name := range names {
+	for _, d := range l.cacheDirs {
+		if d.legacy() || (d.confirmed && livePods[d.owner.podUID]) {
+			continue
+		}
+		d.owner, d.confirmed = containerOwner{}, false
+		unresolved = unresolved || d.record != nil
+	}
+
+	var assigned map[deviceKey]containerRef
+	var listErr error
+	if unresolved {
+		assigned, listErr = l.listDevices()
+		// The answer can include allocations made since the first scan.
+		if err := l.scanCacheDirs(); err != nil {
+			return err
+		}
+	}
+	unavailable := errors.Is(listErr, errPodResourcesUnavailable)
+	if listErr != nil && !unavailable {
+		klog.Errorf("Failed to list pod resources from the kubelet: %v", listErr)
+	}
+	for _, d := range l.cacheDirs {
+		if d.legacy() || d.confirmed || d.record == nil {
+			continue
+		}
+		if unavailable {
+			if named := d.namedOwner(); livePods[named.podUID] {
+				d.owner = named
+			}
+		} else if listErr == nil {
+			d.owner = resolveOwner(d.record, assigned, pods)
+			d.confirmed = d.owner != containerOwner{}
+		}
+	}
+	dropOlderDuplicates(l.cacheDirs)
+
+	for _, d := range l.cacheDirs {
+		switch {
+		case d.owner != containerOwner{}, d.record == nil, listErr != nil && !unavailable:
+			d.unownedSince = time.Time{}
+		case d.unownedSince.IsZero():
+			d.unownedSince = l.now()
+		}
+	}
+	return nil
+}
+
+// scanCacheDirs matches l.cacheDirs to the directories on disk.
+func (l *ContainerLister) scanCacheDirs() error {
+	entries, err := os.ReadDir(l.containerPath)
+	if err != nil {
+		return err
+	}
+	dirs := make(map[string]*cacheDir, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
 		d := l.cacheDirs[name]
-		if d == nil {
-			d = l.newCacheDir(name)
+		isNew := d == nil
+		if isNew {
+			d = &cacheDir{name: name}
 		}
 		dirs[name] = d
-		if d.record == nil {
+		if d.legacy() {
 			d.owner = d.namedOwner()
 			// Allocating again under the same name used to renew the directory.
 			if info, err := os.Stat(filepath.Join(l.containerPath, name)); err == nil {
@@ -89,57 +158,18 @@ func (l *ContainerLister) refreshCacheDirs(names []string, pods []*corev1.Pod, l
 			}
 			continue
 		}
-		if !livePods[d.owner.podUID] {
-			d.owner = containerOwner{}
-			unresolved = true
+		if d.record != nil {
+			continue
+		}
+		record, err := allocation.Read(l.containerPath, name)
+		if record != nil {
+			d.record, d.created = record, record.CreatedAt
+		} else if isNew {
+			klog.Errorf("No usable allocation record for %s, its owner is unknown: %v", name, err)
 		}
 	}
 	l.cacheDirs = dirs
-
-	var assigned map[deviceKey]containerRef
-	var err error
-	if unresolved {
-		assigned, err = l.listDevices()
-		if err != nil && !errors.Is(err, errPodResourcesUnavailable) {
-			klog.Errorf("Failed to list pod resources from the kubelet: %v", err)
-		}
-	}
-	for _, d := range dirs {
-		if d.record == nil || d.owner != (containerOwner{}) {
-			continue
-		}
-		switch {
-		case err == nil:
-			d.owner = resolveOwner(d.record, assigned, pods)
-		case errors.Is(err, errPodResourcesUnavailable):
-			if named := d.namedOwner(); livePods[named.podUID] {
-				d.owner = named
-			}
-		}
-	}
-	dropOlderDuplicates(dirs)
-
-	for _, d := range dirs {
-		switch {
-		case d.owner != containerOwner{}, err != nil && !errors.Is(err, errPodResourcesUnavailable):
-			d.unownedSince = time.Time{}
-		case d.unownedSince.IsZero():
-			d.unownedSince = l.now()
-		}
-	}
-}
-
-func (l *ContainerLister) newCacheDir(name string) *cacheDir {
-	d := &cacheDir{name: name}
-	record, err := allocation.Read(l.containerPath, name)
-	if err != nil {
-		klog.Errorf("Failed to read allocation record of %s: %v", name, err)
-	}
-	if record != nil {
-		d.record = record
-		d.created = record.CreatedAt
-	}
-	return d
+	return nil
 }
 
 // resolveOwner returns the container that holds all recorded devices.
@@ -177,6 +207,6 @@ func dropOlderDuplicates(dirs map[string]*cacheDir) {
 			newest[d.owner] = d
 			d = other
 		}
-		d.owner = containerOwner{}
+		d.owner, d.confirmed = containerOwner{}, false
 	}
 }
