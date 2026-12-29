@@ -144,6 +144,9 @@ spec:
           mountPath: /config
         - name: device-plugin
           mountPath: /var/lib/kubelet/device-plugins
+        - name: pod-resources
+          mountPath: /var/lib/kubelet/pod-resources
+          readOnly: true
         - name: lib
           mountPath: /usr/local/vgpu
         - name: hosttmp
@@ -227,6 +230,11 @@ spec:
         hostPath:
           path: {{ .Values.hostPaths.devicePlugin }}
           type: Directory
+      - name: pod-resources
+        hostPath:
+          # Missing after an upgrade with --reuse-values.
+          path: {{ .Values.hostPaths.podResources | default "/var/lib/kubelet/pod-resources" }}
+          type: DirectoryOrCreate
       - name: lib
         hostPath:
           path: {{ .Values.hostPaths.vgpuLib }}

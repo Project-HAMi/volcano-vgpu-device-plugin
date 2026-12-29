@@ -133,6 +133,7 @@ runtimeClassName: ""
 # Host paths
 hostPaths:
   devicePlugin: /var/lib/kubelet/device-plugins
+  podResources: /var/lib/kubelet/pod-resources
   vgpuLib: /usr/local/vgpu
   tmp: /tmp
   docker: /run/docker
