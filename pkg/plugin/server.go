@@ -103,6 +103,9 @@ type nvidiaDevicePlugin struct {
 
 	imexChannels imex.Channels
 
+	// listKubeletPods returns the pods the kubelet holds and their devices.
+	listKubeletPods kubeletPodLister
+
 	mps         mpsOptions
 	mpsv3       *mpsv3.Allocator
 	mpsv3Cancel context.CancelFunc
@@ -155,6 +158,8 @@ func (o *options) devicePluginForResource(ctx context.Context, resourceManager r
 		cdiAnnotationPrefix: *o.config.Flags.Plugin.CDIAnnotationPrefix,
 
 		imexChannels: o.imexChannels,
+
+		listKubeletPods: newKubeletPodLister(podResourcesSocket),
 
 		mps:   mpsOptions,
 		mpsv3: mpsv3Alloc,
@@ -538,7 +543,7 @@ func (plugin *nvidiaDevicePlugin) Allocate(ctx context.Context, reqs *pluginapi.
 	}
 	nodeName := os.Getenv("NODE_NAME")
 	gpuAmount := len(reqs.ContainerRequests[0].DevicesIds)
-	current, err := util.GetPendingPod(nodeName, gpuAmount)
+	current, err := util.GetPendingPod(nodeName, gpuAmount, plugin.waitingForDevices(ctx))
 	if err != nil {
 		if lerr := nodelock.ReleaseNodeLock(nodeName, util.VGPUDeviceName); lerr != nil {
 			klog.Errorf("release node lock failed: %v", lerr)
