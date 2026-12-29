@@ -61,7 +61,7 @@ func GetNode(nodename string) (*v1.Node, error) {
 // the API until its status is written. Check again for this long before failing.
 var (
 	waitingPodTimeout  = 2 * time.Second
-	waitingPodInterval = 100 * time.Millisecond
+	waitingPodInterval = 250 * time.Millisecond
 )
 
 // GetPendingPod finds the pod an Allocate call is for. waiting reports whether
@@ -77,7 +77,8 @@ func GetPendingPod(node string, gpuAmount int, waiting func(*v1.Pod) bool) (*v1.
 	}
 
 	if waiting != nil {
-		deadline := time.Now().Add(waitingPodTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), waitingPodTimeout)
+		defer cancel()
 		for {
 			pod, err := findWaitingPod(podList.Items, node, gpuAmount, waiting)
 			if pod != nil {
@@ -86,13 +87,17 @@ func GetPendingPod(node string, gpuAmount int, waiting func(*v1.Pod) bool) (*v1.
 			if err == nil {
 				break
 			}
-			if time.Now().After(deadline) {
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(waitingPodInterval):
+			}
+			pods, listErr := client.GetClient().CoreV1().Pods("").List(ctx, listOptions)
+			if listErr != nil {
+				klog.Warningf("Failed to list the waiting pods again: %v", listErr)
 				return nil, err
 			}
-			time.Sleep(waitingPodInterval)
-			if podList, err = client.GetClient().CoreV1().Pods("").List(context.Background(), listOptions); err != nil {
-				return nil, err
-			}
+			podList = pods
 		}
 		klog.Warningf("The kubelet reports no pod waiting for %d devices, matching the pending pod by time", gpuAmount)
 	}

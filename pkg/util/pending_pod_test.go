@@ -17,6 +17,10 @@ limitations under the License.
 package util
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +28,9 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 
 	"volcano.sh/k8s-device-plugin/pkg/util/client"
@@ -98,23 +104,24 @@ func setWaitingPodTimeout(t *testing.T, timeout time.Duration) {
 	t.Cleanup(func() { waitingPodTimeout, waitingPodInterval = oldTimeout, oldInterval })
 }
 
+func waitingPod(name, devices string) *v1.Pod {
+	return &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, Annotations: map[string]string{
+			AssignedNodeAnnotations:          "n1",
+			AssignedIDsToAllocateAnnotations: devices,
+			AssignedTimeAnnotations:          "5",
+			BindTimeAnnotations:              "5",
+			DeviceBindPhase:                  DeviceBindAllocating,
+		}},
+		Status: v1.PodStatus{Phase: v1.PodPending},
+	}
+}
+
 // The kubelet rejected a pod, but its Failed status reaches the API later.
 func TestGetPendingPodRejectedPodStillPending(t *testing.T) {
 	setWaitingPodTimeout(t, 10*time.Second)
-	pod := func(name, devices string) *v1.Pod {
-		return &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, Annotations: map[string]string{
-				AssignedNodeAnnotations:          "n1",
-				AssignedIDsToAllocateAnnotations: devices,
-				AssignedTimeAnnotations:          "5",
-				BindTimeAnnotations:              "5",
-				DeviceBindPhase:                  DeviceBindAllocating,
-			}},
-			Status: v1.PodStatus{Phase: v1.PodPending},
-		}
-	}
-	rejected := pod("rejected", "GPU-1,NVIDIA,100,0:")
-	cs := fake.NewClientset(rejected, pod("next", "GPU-2,NVIDIA,100,0:"))
+	rejected := waitingPod("rejected", "GPU-1,NVIDIA,100,0:")
+	cs := fake.NewClientset(rejected, waitingPod("next", "GPU-2,NVIDIA,100,0:"))
 	lists := 0
 	cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		if lists++; lists == 3 {
@@ -131,4 +138,37 @@ func TestGetPendingPodRejectedPodStillPending(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "next", got.Name)
 	require.Equal(t, 3, lists)
+}
+
+// The API server stops answering while the plugin checks the pods again.
+func TestGetPendingPodStalledAPI(t *testing.T) {
+	setWaitingPodTimeout(t, 200*time.Millisecond)
+	pods, err := json.Marshal(v1.PodList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+		Items:    []v1.Pod{*waitingPod("a", "GPU-1,NVIDIA,100,0:"), *waitingPod("b", "GPU-2,NVIDIA,100,0:")},
+	})
+	require.NoError(t, err)
+	var lists atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if lists.Add(1) > 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(pods)
+	}))
+	t.Cleanup(srv.Close)
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	require.NoError(t, err)
+	client.SetClient(cs)
+	t.Cleanup(client.ResetClient)
+
+	start := time.Now()
+	_, err = GetPendingPod("n1", 1, func(*v1.Pod) bool { return true })
+	require.ErrorContains(t, err, "ambiguous pending pods")
+	require.Less(t, time.Since(start), 3*time.Second)
+	require.EqualValues(t, 2, lists.Load())
 }
