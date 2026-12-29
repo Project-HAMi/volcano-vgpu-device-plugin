@@ -18,11 +18,14 @@ package util
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"volcano.sh/k8s-device-plugin/pkg/util/client"
 )
@@ -51,6 +54,7 @@ func TestGetPendingPodWaiting(t *testing.T) {
 		pod("late", "GPU-1,NVIDIA,100,0:", "9"),
 	))
 	t.Cleanup(client.ResetClient)
+	setWaitingPodTimeout(t, 20*time.Millisecond)
 	only := func(names ...string) func(*v1.Pod) bool {
 		return func(p *v1.Pod) bool {
 			for _, n := range names {
@@ -85,4 +89,46 @@ func TestGetPendingPodWaiting(t *testing.T) {
 			require.Equal(t, tt.want, got.Name)
 		})
 	}
+}
+
+func setWaitingPodTimeout(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	oldTimeout, oldInterval := waitingPodTimeout, waitingPodInterval
+	waitingPodTimeout, waitingPodInterval = timeout, time.Millisecond
+	t.Cleanup(func() { waitingPodTimeout, waitingPodInterval = oldTimeout, oldInterval })
+}
+
+// The kubelet rejected a pod, but its Failed status reaches the API later.
+func TestGetPendingPodRejectedPodStillPending(t *testing.T) {
+	setWaitingPodTimeout(t, 10*time.Second)
+	pod := func(name, devices string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, Annotations: map[string]string{
+				AssignedNodeAnnotations:          "n1",
+				AssignedIDsToAllocateAnnotations: devices,
+				AssignedTimeAnnotations:          "5",
+				BindTimeAnnotations:              "5",
+				DeviceBindPhase:                  DeviceBindAllocating,
+			}},
+			Status: v1.PodStatus{Phase: v1.PodPending},
+		}
+	}
+	rejected := pod("rejected", "GPU-1,NVIDIA,100,0:")
+	cs := fake.NewClientset(rejected, pod("next", "GPU-2,NVIDIA,100,0:"))
+	lists := 0
+	cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if lists++; lists == 3 {
+			failed := rejected.DeepCopy()
+			failed.Status.Phase = v1.PodFailed
+			require.NoError(t, cs.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), failed, "ns"))
+		}
+		return false, nil, nil
+	})
+	client.SetClient(cs)
+	t.Cleanup(client.ResetClient)
+
+	got, err := GetPendingPod("n1", 1, func(*v1.Pod) bool { return true })
+	require.NoError(t, err)
+	require.Equal(t, "next", got.Name)
+	require.Equal(t, 3, lists)
 }
