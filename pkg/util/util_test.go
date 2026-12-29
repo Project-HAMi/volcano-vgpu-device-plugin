@@ -305,7 +305,7 @@ func TestGetPendingPodScopesListToNode(t *testing.T) {
 			client.SetClient(cs)
 			t.Cleanup(client.ResetClient)
 
-			if _, err := GetPendingPod(node, 1); err == nil {
+			if _, err := GetPendingPod(node, 1, nil); err == nil {
 				t.Fatal("expected an error for an empty pod list")
 			}
 			want := ""

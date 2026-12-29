@@ -57,7 +57,16 @@ func GetNode(nodename string) (*v1.Node, error) {
 	return n, err
 }
 
-func GetPendingPod(node string, gpuAmount int) (*v1.Pod, error) {
+// Kubelets before 1.34 keep listing a pod they rejected, and it stays Pending in
+// the API until its status is written. Check again for this long before failing.
+var (
+	waitingPodTimeout  = 2 * time.Second
+	waitingPodInterval = 250 * time.Millisecond
+)
+
+// GetPendingPod finds the pod an Allocate call is for. waiting reports whether
+// the kubelet can be allocating for a pod, and is nil when that is unknown.
+func GetPendingPod(node string, gpuAmount int, waiting func(*v1.Pod) bool) (*v1.Pod, error) {
 	listOptions := metav1.ListOptions{}
 	if node != "" {
 		listOptions.FieldSelector = "spec.nodeName=" + node
@@ -65,6 +74,32 @@ func GetPendingPod(node string, gpuAmount int) (*v1.Pod, error) {
 	podList, err := client.GetClient().CoreV1().Pods("").List(context.Background(), listOptions)
 	if err != nil {
 		return nil, err
+	}
+
+	if waiting != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), waitingPodTimeout)
+		defer cancel()
+		for {
+			pod, err := findWaitingPod(podList.Items, node, gpuAmount, waiting)
+			if pod != nil {
+				return pod, nil
+			}
+			if err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(waitingPodInterval):
+			}
+			pods, listErr := client.GetClient().CoreV1().Pods("").List(ctx, listOptions)
+			if listErr != nil {
+				klog.Warningf("Failed to list the waiting pods again: %v", listErr)
+				return nil, err
+			}
+			podList = pods
+		}
+		klog.Warningf("The kubelet reports no pod waiting for %d devices, matching the pending pod by time", gpuAmount)
 	}
 
 	oldestPod, err := getOldestPod(podList.Items, node, gpuAmount)
@@ -76,6 +111,30 @@ func GetPendingPod(node string, gpuAmount int) (*v1.Pod, error) {
 	}
 
 	return oldestPod, nil
+}
+
+// findWaitingPod returns the only pod in pods that waits for gpuAmount devices,
+// nil if there is none, and an error if there are several.
+func findWaitingPod(pods []v1.Pod, node string, gpuAmount int, waiting func(*v1.Pod) bool) (*v1.Pod, error) {
+	var current *v1.Pod
+	for i := range pods {
+		if !waiting(&pods[i]) {
+			continue
+		}
+		pod, err := getOldestPod(pods[i:i+1], node, gpuAmount)
+		if err != nil {
+			return nil, err
+		}
+		if pod == nil {
+			continue
+		}
+		if current != nil {
+			return nil, fmt.Errorf("ambiguous pending pods %s/%s and %s/%s on node %s: both wait for %d devices",
+				current.Namespace, current.Name, pod.Namespace, pod.Name, node, gpuAmount)
+		}
+		current = pod
+	}
+	return current, nil
 }
 
 // getOldestPod picks the pod kubelet is allocating for. Kubelet does not send
