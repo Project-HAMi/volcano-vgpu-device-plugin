@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -70,11 +69,8 @@ func servePodResources(t *testing.T, srv podresourcesapi.PodResourcesListerServe
 	return socket
 }
 
-// The kubelet rejects lookups above 100 per second, which a burst of pods reaches.
-func TestKubeletPodListerRetriesRateLimit(t *testing.T) {
-	srv := &limitedPodResources{code: codes.ResourceExhausted}
-	srv.rejects.Store(3)
-	pods, err := newKubeletPodLister(servePodResources(t, srv))(context.Background())
+func TestKubeletPodLister(t *testing.T) {
+	pods, err := newKubeletPodLister(servePodResources(t, &limitedPodResources{}))(context.Background())
 	require.NoError(t, err)
 	require.Len(t, pods, 1)
 }
@@ -84,15 +80,6 @@ func TestKubeletPodListerReturnsOtherErrors(t *testing.T) {
 	srv.rejects.Store(1)
 	_, err := newKubeletPodLister(servePodResources(t, srv))(context.Background())
 	require.Equal(t, codes.Internal, status.Code(err))
-}
-
-func TestKubeletPodListerGivesUp(t *testing.T) {
-	srv := &limitedPodResources{code: codes.ResourceExhausted}
-	srv.rejects.Store(1 << 30)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	_, err := newKubeletPodLister(servePodResources(t, srv))(ctx)
-	require.Error(t, err)
 }
 
 func kubeletPod(name string, containers ...*podresourcesapi.ContainerResources) *podresourcesapi.PodResources {

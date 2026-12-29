@@ -21,9 +21,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	podresourcesapi "k8s.io/kubelet/pkg/apis/podresources/v1"
@@ -36,8 +34,6 @@ const (
 	// Same limit as the kubelet's own pod-resources client.
 	podResourcesMaxMsgSize = 16 * 1024 * 1024
 	podResourcesTimeout    = 2 * time.Second
-	// The kubelet accepts 100 lookups per second with a burst of 10.
-	podResourcesRetryInterval = 10 * time.Millisecond
 )
 
 // kubeletPodLister returns the pods the kubelet holds and their devices.
@@ -54,21 +50,11 @@ func newKubeletPodLister(socket string) kubeletPodLister {
 		defer func() { _ = conn.Close() }()
 		ctx, cancel := context.WithTimeout(ctx, podResourcesTimeout)
 		defer cancel()
-		client := podresourcesapi.NewPodResourcesListerClient(conn)
-		for {
-			resp, err := client.List(ctx, &podresourcesapi.ListPodResourcesRequest{})
-			if err == nil {
-				return resp.GetPodResources(), nil
-			}
-			if status.Code(err) != codes.ResourceExhausted {
-				return nil, err
-			}
-			select {
-			case <-ctx.Done():
-				return nil, err
-			case <-time.After(podResourcesRetryInterval):
-			}
+		resp, err := podresourcesapi.NewPodResourcesListerClient(conn).List(ctx, &podresourcesapi.ListPodResourcesRequest{})
+		if err != nil {
+			return nil, err
 		}
+		return resp.GetPodResources(), nil
 	}
 }
 
